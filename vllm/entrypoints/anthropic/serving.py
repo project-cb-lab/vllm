@@ -658,7 +658,8 @@ class AnthropicServingMessages(OpenAIServingChat):
     ) -> None:
         """Convert user tool_result with text and image support."""
         tool_text = ""
-        tool_image_urls: list[str] = []
+        structured_parts: list[dict[str, Any]] = []
+        has_image = False
         tool_reference: list[dict[str, Any]] = []
 
         if isinstance(block.content, str):
@@ -670,12 +671,17 @@ class AnthropicServingMessages(OpenAIServingChat):
                     continue
                 item_type = item.get("type")
                 if item_type == "text":
-                    text_parts.append(item.get("text", ""))
+                    text = item.get("text", "")
+                    text_parts.append(text)
+                    structured_parts.append({"type": "text", "text": text})
                 elif item_type == "image":
                     source = item.get("source", {})
                     url = cls._convert_image_source_to_url(source)
                     if url:
-                        tool_image_urls.append(url)
+                        structured_parts.append(
+                            {"type": "image_url", "image_url": {"url": url}}
+                        )
+                        has_image = True
                 elif item_type == "tool_reference":
                     ref_name = item.get("tool_name") or item.get("name")
                     if ref_name:
@@ -684,13 +690,20 @@ class AnthropicServingMessages(OpenAIServingChat):
                         )
             tool_text = "\n".join(text_parts)
 
-        tool_content: str | list[dict[str, Any]] = tool_text or ""
+        # Images stay inside their tool message, in order with the text, so a
+        # tool_result is never split into tool + user messages.
+        tool_content: str | list[dict[str, Any]] = (
+            structured_parts if has_image else (tool_text or "")
+        )
         if tool_reference:
             # One tool message per tool_result. Chat templates that expand
             # tool references check the first content part.
-            tool_content = tool_reference
-            if tool_text:
-                tool_content.append({"type": "text", "text": tool_text})
+            if has_image:
+                tool_content = tool_reference + structured_parts
+            else:
+                tool_content = tool_reference
+                if tool_text:
+                    tool_content.append({"type": "text", "text": tool_text})
         openai_messages.append(
             {
                 "role": "tool",
@@ -698,17 +711,6 @@ class AnthropicServingMessages(OpenAIServingChat):
                 "content": tool_content,
             }
         )
-
-        if tool_image_urls:
-            openai_messages.append(
-                {
-                    "role": "user",
-                    "content": [  # type: ignore[dict-item]
-                        {"type": "image_url", "image_url": {"url": img}}
-                        for img in tool_image_urls
-                    ],
-                }
-            )
 
     @classmethod
     def _build_base_request(
