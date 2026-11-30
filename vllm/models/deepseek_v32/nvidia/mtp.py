@@ -27,7 +27,11 @@ from vllm.model_executor.models.deepseek_mtp import SharedHead
 from vllm.model_executor.models.deepseek_v2 import (
     DeepseekV2MixtureOfExperts,
     DeepseekV2MoE,
+    finalize_mega_moe_weights,
     get_spec_layer_idx_from_weight_name,
+    load_mega_moe_expert_weight,
+    mega_moe_routed_experts_prefix,
+    reject_mega_moe_reload,
 )
 from vllm.model_executor.models.interfaces import SupportsPP
 from vllm.model_executor.models.utils import (
@@ -268,6 +272,7 @@ class DeepseekV32MultiTokenPredictor(nn.Module):
 class DeepseekV32MTP(nn.Module, DeepseekV2MixtureOfExperts, SupportsPP):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
+        self.model_config = vllm_config.model_config
         self.config = vllm_config.model_config.hf_config
         self.quant_config = vllm_config.quant_config
         self.model = DeepseekV32MultiTokenPredictor(
@@ -357,6 +362,7 @@ class DeepseekV32MTP(nn.Module, DeepseekV2MixtureOfExperts, SupportsPP):
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        reject_mega_moe_reload(self, self.model_config)
         stacked_params_mapping = [
             ("gate_up_proj", "gate_proj", 0),
             ("gate_up_proj", "up_proj", 1),
@@ -369,9 +375,11 @@ class DeepseekV32MTP(nn.Module, DeepseekV2MixtureOfExperts, SupportsPP):
             ckpt_down_proj_name="down_proj",
             ckpt_up_proj_name="up_proj",
             num_experts=self.config.n_routed_experts,
+            routed_experts_prefix=mega_moe_routed_experts_prefix(self.moe_mlp_layers),
         )
 
         params_dict = dict(self.named_parameters())
+        modules = dict(self.named_modules())
         loaded_params: set[str] = set()
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name or self.is_unused_checkpoint_weight(name):
@@ -389,6 +397,10 @@ class DeepseekV32MTP(nn.Module, DeepseekV2MixtureOfExperts, SupportsPP):
                     loaded_params.add(name)
                 continue
             name = self._rewrite_spec_layer_name(spec_layer, name)
+            mega_moe_params = load_mega_moe_expert_weight(modules, name, loaded_weight)
+            if mega_moe_params is not None:
+                loaded_params.update(mega_moe_params)
+                continue
 
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 if weight_name not in name:
@@ -457,3 +469,6 @@ class DeepseekV32MTP(nn.Module, DeepseekV2MixtureOfExperts, SupportsPP):
                         weight_loader(param, loaded_weight)
             loaded_params.add(name)
         return loaded_params
+
+    def process_weights_after_loading(self) -> None:
+        finalize_mega_moe_weights(self.moe_mlp_layers)
