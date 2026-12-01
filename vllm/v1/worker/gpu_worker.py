@@ -135,7 +135,7 @@ from vllm.v1.worker.startup_plan import (
     maybe_save_startup_plan,
 )
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
-from vllm.v1.worker.workspace import init_workspace_manager
+from vllm.v1.worker.workspace import init_workspace_manager, unlock_workspace
 
 from ...model_executor.model_loader import TensorizerLoader
 from .gpu.cudagraph_utils import has_compiled_submodule
@@ -239,6 +239,8 @@ class Worker(WorkerBase):
     ):
         if not HAS_TRITON and not current_platform.uses_standalone_cpu_model_runner():
             raise ValueError("vLLM's model runner requires Triton.")
+        self._checkpoint_graphs_released = False
+        self._sleeping_tags: set[str] = set()
 
         super().__init__(
             vllm_config=vllm_config,
@@ -320,20 +322,24 @@ class Worker(WorkerBase):
             )
         return parameters
 
-    def _discardable_parameters(self, model: nn.Module) -> set[int]:
+    def _discardable_parameters(
+        self, model: nn.Module, keep_draft: bool = False
+    ) -> set[int]:
         """Storage of the parameters the weight update rewrites."""
         storage = {
             name: parameter.untyped_storage().data_ptr()
             for name, parameter in self._get_sleep_parameters(model).items()
         }
+        patterns = list(self.model_config.sleep_preserve_parameter_names)
+        if keep_draft:
+            patterns.append("draft.*")
         preserved: set[int] = set()
-        for pattern in self.model_config.sleep_preserve_parameter_names:
+        for pattern in patterns:
             matches = fnmatch_filter(storage, pattern)
             if not matches and pattern != "draft.*":
                 raise ValueError(f"No parameter matches sleep retention: {pattern}")
             preserved.update(storage[name] for name in matches)
         draft_names = fnmatch_filter(storage, "draft.*")
-        patterns = self.model_config.sleep_preserve_parameter_names
         if draft_names and not any(fnmatch_filter(draft_names, p) for p in patterns):
             logger.warning_once(
                 "Level 2 sleep discards draft model weights; reload_weights "
@@ -361,6 +367,7 @@ class Worker(WorkerBase):
         if extensible_kv_cache is not None:
             extensible_kv_cache.release_physical()
         self.sleep_mode_backend.suspend(discardable)
+        self._sleeping_tags = {"weights", "kv_cache"}
         if self.vllm_config.model_config.enable_nccl_comm_suspend:
             suspend_device_comms()
 
@@ -383,6 +390,7 @@ class Worker(WorkerBase):
 
     def wake_up(self, tags: list[str] | None = None) -> None:
         self.sleep_mode_backend.resume(tags)
+        self._sleeping_tags = set() if tags is None else self._sleeping_tags - set(tags)
         wake_kv_cache = tags is None or "kv_cache" in tags
         # Back the extensible KV cache before the connector re-registers it.
         extensible_kv_cache = getattr(self.model_runner, "extensible_kv_cache", None)
@@ -395,7 +403,19 @@ class Worker(WorkerBase):
 
         self.synchronize_device()
 
+        if self._checkpoint_graphs_released and not self._sleeping_tags:
+            self._capture_released_graphs()
+
     def discard(self, tags: tuple[str, ...]) -> None:
+        self._sleeping_tags.update(tags)
+        if "weights" in tags:
+            self.sleep_mode_backend.suspend(
+                self._discardable_parameters(self.model_runner.model, keep_draft=True),
+                tags=("weights",),
+            )
+            tags = tuple(tag for tag in tags if tag != "weights")
+            if not tags:
+                return
         if has_kv_transfer_group() and "kv_cache" in tags:
             get_kv_transfer_group().unregister_kv_caches()
         # Outside the allocator pool, like in sleep.
@@ -405,10 +425,37 @@ class Worker(WorkerBase):
         self.sleep_mode_backend.discard(tags)
 
     def checkpoint_prepare(self) -> None:
+        if self._checkpoint_graphs_captured():
+            self.model_runner.release_cuda_graphs()
+            self._checkpoint_graphs_released = True
+        # Connectors are created after the communicators, so release them first.
+        if has_kv_transfer_group():
+            get_kv_transfer_group().checkpoint_prepare()
         checkpoint_prepare_distributed_state()
 
-    def checkpoint_restore(self) -> None:
+    def checkpoint_restore(self, kv_engine_id: str | None = None) -> None:
+        if kv_engine_id is not None:
+            assert self.vllm_config.kv_transfer_config is not None
+            self.vllm_config.kv_transfer_config.engine_id = kv_engine_id
         checkpoint_restore_distributed_state()
+        if has_kv_transfer_group():
+            get_kv_transfer_group().checkpoint_restore()
+
+    def _capture_released_graphs(self) -> None:
+        """Capture the graphs `checkpoint_prepare` released."""
+        unlock_workspace()
+        with (
+            self.model_runner.eplb.suppress(),
+            self._get_cudagraph_capture_context(),
+        ):
+            self.model_runner.capture_model()
+        self._checkpoint_graphs_released = False
+
+    def _checkpoint_graphs_captured(self) -> bool:
+        return not (
+            self.model_config.enforce_eager
+            or self.parallel_config.world_size_across_dp == 1
+        )
 
     def _weight_checksum_prefix(self) -> str:
         # data_parallel_rank is 0 in dense workers; only the index is unique.
