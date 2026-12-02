@@ -72,7 +72,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
 from vllm.utils.hashing import sha256
-from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import DISCARD_BLOCK_ID, BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import (
@@ -131,7 +130,8 @@ def _as_mock(value: object) -> MagicMock:
     return value
 
 
-def test_update_offload_keys_without_scanning_hash_prefix():
+@pytest.mark.parametrize("eager_positions", [False, True])
+def test_update_offload_keys_without_scanning_hash_prefix(eager_positions):
     """Incremental key updates must not iterate over the earlier request hashes."""
 
     class IndexOnlyHashes(list[BlockHash]):
@@ -141,12 +141,19 @@ def test_update_offload_keys_without_scanning_hash_prefix():
     config = MagicMock()
     config.kv_group_configs = [
         SimpleNamespace(
-            group_idx=group_idx, hashes_per_chunk=stride, tokens_per_chunk=16 * stride
+            group_idx=group_idx,
+            hashes_per_chunk=stride,
+            tokens_per_chunk=16 * stride,
+            manager_cls=ShortConvStateManager,
         )
-        for group_idx, stride in enumerate((1, 2, 4))
+        for group_idx, stride in enumerate((1, 1, 2, 4))
     ]
-    request = MagicMock(kv_transfer_params=None, block_hashes=IndexOnlyHashes())
+    config.tokens_per_hash = 16
+    request = MagicMock(
+        kv_transfer_params=None, block_hashes=IndexOnlyHashes(), resumable=False
+    )
     context = ReqContext("test")
+    context.requires_eager_key_positions = eager_positions
     state = RequestOffloadState(config, request, context, RequestOffloadingContext())
 
     for num_hashes in (0, 1, 4, 7, 7, 8):
@@ -154,14 +161,20 @@ def test_update_offload_keys_without_scanning_hash_prefix():
             BlockHash(bytes([i])) for i in range(len(request.block_hashes), num_hashes)
         )
         state.update_offload_keys()
-        for group_idx, stride in enumerate((1, 2, 4)):
+        for group_idx, stride in enumerate((1, 1, 2, 4)):
             expected = [
                 make_offload_key(bytes([i]), group_idx)
                 for i in range(stride - 1, num_hashes, stride)
             ]
-            assert state.group_states[group_idx].offload_keys == expected
             for chunk_idx, key in enumerate(expected, 1):
                 assert context.get_offload_key_position(key) == chunk_idx * stride * 16
+                if eager_positions:
+                    assert (
+                        context._offload_key_positions[key] == chunk_idx * stride * 16
+                    )
+            keys = state.group_states[group_idx].offload_keys
+            assert list(keys) == expected
+            assert list(keys[::-2]) == expected[::-2]
 
 
 def test_streaming_resume_refreshes_recomputed_offload_keys():

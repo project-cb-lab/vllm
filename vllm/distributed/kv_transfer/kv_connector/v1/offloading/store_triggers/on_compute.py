@@ -174,13 +174,12 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                 block_ids = group_state.block_ids
                 num_group_blocks = 0
                 start_gpu_block_idx: int | None = None
-                for idx, offload_key in enumerate(
-                    group_state.offload_keys[start_chunk_idx:num_chunks]
-                ):
+                for chunk_idx in range(start_chunk_idx, num_chunks):
+                    if block_ids[(chunk_idx + 1) * blocks_per_chunk - 1] == 0:
+                        continue
+                    offload_key = group_state.offload_keys[chunk_idx]
                     if offload_key not in keys_to_store:
                         continue
-
-                    chunk_idx = start_chunk_idx + idx
 
                     self._events_tracker.record_store(
                         req, group_config, chunk_idx, offload_key

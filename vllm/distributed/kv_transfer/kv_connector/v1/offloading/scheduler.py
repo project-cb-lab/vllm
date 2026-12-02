@@ -973,7 +973,7 @@ class OffloadingConnectorScheduler:
         if request.resumable and self.use_lookahead_block_hashes:
             # Core may have recomputed block hashes after preemption.
             for group_state in req_status.group_states:
-                group_state.offload_keys.clear()
+                group_state.offload_keys = []
         req_status.update_offload_keys()
         req_status.num_locally_computed_tokens = num_computed_tokens
 
@@ -1169,6 +1169,7 @@ class OffloadingConnectorScheduler:
                 assert len(offload_keys) >= end_chunk_idx
                 group_keys_to_load = offload_keys[start_chunk_idx:end_chunk_idx]
                 if partial_tail_boundary is not None:
+                    group_keys_to_load = list(group_keys_to_load)
                     group_keys_to_load.append(
                         req_status.register_boundary_key(
                             group_config.group_idx,
