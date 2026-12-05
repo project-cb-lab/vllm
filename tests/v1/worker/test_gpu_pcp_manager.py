@@ -18,6 +18,7 @@ from vllm.v1.worker.gpu import pcp_manager as pcp_manager_module
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers, set_dummy_context
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
+from vllm.v1.worker.gpu.spec_decode.dflash import speculator as dflash_speculator
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
@@ -122,6 +123,88 @@ def test_validate_config_rejects_pcp_for_other_dflash_variants(speculator_config
     )
     with pytest.raises(NotImplementedError, match="MRV2 PCP does not support"):
         PCPManager.validate_config(config, supports_mm_inputs=False)
+
+
+@pytest.mark.parametrize("dummy_run", [False, True])
+def test_dflash_propose_refreshes_shared_block_tables_under_pcp(monkeypatch, dummy_run):
+    # Under PCP the model runner prepares rank-local block tables, so the
+    # replicated draft owns the shared ones: gathered for a real step, nulled
+    # for a dummy step, which must not address the previous step's blocks.
+    class InputsPrepared(Exception):
+        pass
+
+    def stop(*args, **kwargs):
+        raise InputsPrepared
+
+    monkeypatch.setattr(dflash_speculator, "prepare_dflash_inputs", stop)
+    calls = []
+    idx_mapping = torch.tensor([2, 0], dtype=torch.int32)
+    block_tables = SimpleNamespace(
+        gather_block_tables=lambda idx_mapping, num_reqs_padded: calls.append(
+            ("gather", idx_mapping, num_reqs_padded)
+        ),
+        get_dummy_block_tables=lambda num_reqs: calls.append(("dummy", num_reqs)),
+        slot_mappings=torch.zeros(1, 8, dtype=torch.int64),
+        input_block_tables=[torch.zeros(4, 4, dtype=torch.int32)],
+        block_sizes=[4],
+        cp_rank=0,
+        cp_interleave=1,
+    )
+    draft = SimpleNamespace(
+        context_kv_only=False,
+        num_query_per_req=3,
+        num_speculative_steps=2,
+        max_model_len=128,
+        max_num_reqs=4,
+        max_num_tokens=8,
+        pcp_manager=object(),
+        block_tables=block_tables,
+        draft_kv_cache_group_id=0,
+        draft_kv_cache_group_ids=[0],
+        attn_groups=[[SimpleNamespace(kernel_block_stride=0)]],
+        input_buffers=None,
+        context_positions=None,
+        _context_slot_mappings=[None],
+        sample_indices=None,
+        sample_pos=None,
+        sample_idx_mapping=None,
+        temperature=None,
+        seeds=None,
+        dcp_size=1,
+        parallel_drafting_token_id=0,
+        sample_from_anchor=False,
+    )
+    input_batch = SimpleNamespace(
+        num_reqs=2,
+        num_tokens=4,
+        seq_lens_cpu_upper_bound=torch.tensor([2, 2]),
+        idx_mapping=idx_mapping,
+    )
+
+    with pytest.raises(InputsPrepared):
+        dflash_speculator.DFlashSpeculator.propose(
+            draft,
+            input_batch,
+            {},
+            {},
+            torch.zeros(4, 1),
+            None,
+            torch.ones(2, dtype=torch.int32),
+            torch.zeros(2, dtype=torch.int32),
+            torch.zeros(4, dtype=torch.int64),
+            torch.zeros(4, dtype=torch.int64),
+            torch.zeros(4),
+            torch.zeros(4, dtype=torch.int64),
+            dummy_run=dummy_run,
+        )
+
+    if dummy_run:
+        assert calls == [("dummy", 2)]
+    else:
+        assert len(calls) == 1
+        assert calls[0][0] == "gather"
+        assert calls[0][1] is idx_mapping
+        assert calls[0][2] == 2
 
 
 def test_sharded_decode_piecewise_graph_padding(monkeypatch):

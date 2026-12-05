@@ -561,10 +561,16 @@ class DFlashSpeculator(DraftModelSpeculator):
             )
             return self.draft_tokens[:num_reqs]
 
-        if self.pcp_manager is not None and not dummy_run:
-            self.block_tables.gather_block_tables(
-                input_batch.idx_mapping, num_reqs_padded=num_reqs
-            )
+        if self.pcp_manager is not None:
+            # The model runner prepares rank-local block tables under PCP, so
+            # the shared tables the draft reads are refreshed here. A dummy step
+            # nulls them: ids left by the last real step may name freed blocks.
+            if dummy_run:
+                self.block_tables.get_dummy_block_tables(num_reqs)
+            else:
+                self.block_tables.gather_block_tables(
+                    input_batch.idx_mapping, num_reqs_padded=num_reqs
+                )
 
         # The query slot mapping is written into the shared BlockTables slot_mappings.
         # That buffer's address is what the captured CUDA graph reads from at replay.
