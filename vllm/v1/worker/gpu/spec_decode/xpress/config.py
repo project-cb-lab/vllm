@@ -9,6 +9,7 @@ class XPressSpeculatorConfig(DFlashSpeculatorConfig):
         "vllm.v1.worker.gpu.spec_decode.xpress.speculator.XPressSpeculator"
     )
     supported_options = frozenset({"xpress_topc"})
+    supports_pcp = False
 
     @classmethod
     def apply_options(cls, spec: SpeculativeConfig) -> None:

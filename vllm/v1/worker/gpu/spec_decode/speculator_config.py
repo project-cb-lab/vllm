@@ -154,9 +154,8 @@ class SpeculatorConfig:
         """Why prefill context parallelism can't be used, or None."""
         if self.supports_pcp:
             return None
-        return (
-            "MRV2 PCP only supports DSpark or single-module MTP speculative decoding."
-        )
+        name = type(self).__name__.removesuffix("SpeculatorConfig")
+        return f"MRV2 PCP does not support {name} speculative decoding."
 
 
 class DraftModelSpeculatorConfig(SpeculatorConfig):

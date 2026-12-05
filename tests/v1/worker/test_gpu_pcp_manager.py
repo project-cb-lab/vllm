@@ -18,8 +18,13 @@ from vllm.v1.worker.gpu import pcp_manager as pcp_manager_module
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers, set_dummy_context
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
+from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.dspine.config import DSpineSpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.lilicorr.config import LiLiCorrSpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.xpress.config import XPressSpeculatorConfig
 
 
 def _copy_to_cpu(value, device=None, dtype=None, out=None):
@@ -82,15 +87,21 @@ def test_validate_config_rejects_full_graph_for_prefills():
         )
 
 
+@pytest.mark.parametrize(
+    "speculator_config_cls",
+    [DFlashSpeculatorConfig, DFlash2SpeculatorConfig, DSparkSpeculatorConfig],
+)
 @pytest.mark.parametrize("draft_uses_mla", [False, True])
 @pytest.mark.parametrize("dcp_size", [1, 2, 4])
-def test_validate_config_dcp_for_dspark(draft_uses_mla, dcp_size):
+def test_validate_config_dcp_for_replicated_dflash_drafts(
+    speculator_config_cls, draft_uses_mla, dcp_size
+):
     config = _make_config(CUDAGraphMode.NONE)
     config.parallel_config.prefill_context_parallel_size = 4
     config.parallel_config.decode_context_parallel_size = dcp_size
     config.model_config.hf_text_config.index_topk = 1
     config.speculative_config = fake_speculative_config(
-        DSparkSpeculatorConfig,
+        speculator_config_cls,
         draft_decode_context_parallel_size=dcp_size if draft_uses_mla else 1,
     )
     if draft_uses_mla and dcp_size == 2:
@@ -98,6 +109,19 @@ def test_validate_config_dcp_for_dspark(draft_uses_mla, dcp_size):
             PCPManager.validate_config(config, supports_mm_inputs=False)
         return
     PCPManager.validate_config(config, supports_mm_inputs=False)
+
+
+@pytest.mark.parametrize(
+    "speculator_config_cls",
+    [DSpineSpeculatorConfig, LiLiCorrSpeculatorConfig, XPressSpeculatorConfig],
+)
+def test_validate_config_rejects_pcp_for_other_dflash_variants(speculator_config_cls):
+    config = _make_config(CUDAGraphMode.NONE)
+    config.speculative_config = fake_speculative_config(
+        speculator_config_cls, draft_decode_context_parallel_size=1
+    )
+    with pytest.raises(NotImplementedError, match="MRV2 PCP does not support"):
+        PCPManager.validate_config(config, supports_mm_inputs=False)
 
 
 def test_sharded_decode_piecewise_graph_padding(monkeypatch):

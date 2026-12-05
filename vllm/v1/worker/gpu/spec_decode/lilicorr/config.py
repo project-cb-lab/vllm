@@ -9,3 +9,4 @@ class LiLiCorrSpeculatorConfig(DFlashSpeculatorConfig):
     )
     # Draft-side watermarking doesn't cover candidate-head drafting yet.
     supports_watermarking = False
+    supports_pcp = False

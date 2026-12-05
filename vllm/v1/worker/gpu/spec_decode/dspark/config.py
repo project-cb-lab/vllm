@@ -15,7 +15,7 @@ from vllm.v1.worker.gpu.spec_decode.eagle.config import (
 )
 
 if TYPE_CHECKING:
-    from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
+    from vllm.config import ModelConfig, SpeculativeConfig
 
 
 def dspark_draft_supports_eplb(draft_model_config: "ModelConfig") -> bool:
@@ -37,7 +37,6 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
     uses_separate_workspace_lane = True
     # DSpark predicts acceptance with its own confidence head.
     adaptive_verification_uses_draft_logits = False
-    supports_pcp = True
 
     @classmethod
     def matches(cls, spec: "SpeculativeConfig") -> bool:
@@ -153,16 +152,3 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
             self.spec_config.enable_adaptive_verification,
             self.spec_config.draft_tensor_parallel_size,
         ]
-
-    def pcp_unsupported_reason(self, parallel_config: "ParallelConfig") -> str | None:
-        dcp_size = parallel_config.decode_context_parallel_size
-        pcp_size = parallel_config.prefill_context_parallel_size
-        if (
-            dcp_size not in (1, pcp_size)
-            and self.spec_config.draft_decode_context_parallel_size != 1
-        ):
-            return (
-                "MRV2 PCP DSpark requires DCP=1 or DCP=PCP; got "
-                f"DCP={dcp_size}, PCP={pcp_size}."
-            )
-        return super().pcp_unsupported_reason(parallel_config)
