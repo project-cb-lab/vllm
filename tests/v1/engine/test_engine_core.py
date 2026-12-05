@@ -7,7 +7,7 @@ import time
 import uuid
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
-from unittest.mock import MagicMock, PropertyMock, patch
+from unittest.mock import MagicMock, PropertyMock, call, patch
 
 import pytest
 import torch
@@ -928,23 +928,31 @@ def _executor_calls(core: EngineCoreProc) -> list[str]:
 
 
 def test_checkpoint_prepare_then_restore_run_in_order():
-    """Preparing drains, then discards the KV cache and releases external
-    state. Restoring brings external state back before the KV cache wakes and
-    scheduling resumes. Repeating either is a no-op."""
+    """Preparing drains and releases the KV cache and external state. Restoring
+    takes a new KV engine id, then brings them back. Repeating is a no-op."""
     core = _pausable_engine_core_proc()
     core.vllm_config = MagicMock()
+    core.vllm_config.model_config.checkpoint_release_weights = False
     core.model_executor.is_sleeping = False
     core._reset_caches = MagicMock()
     core.reject_new_requests = False
-    core.scheduler.get_kv_connector.return_value = None
+    kv_connector = MagicMock()
+    kv_connector.supports_checkpoint.return_value = True
+    core.scheduler.get_kv_connector.return_value = kv_connector
+    core.vllm_config.kv_transfer_config.engine_id = "source"
+    # Record the connector calls among the executor calls.
+    core.model_executor.attach_mock(kv_connector, "kv_connector")
+    core.model_executor.get_kv_connector_handshake_metadata.return_value = []
 
     assert core.checkpoint_prepare("wait") is None
     assert core.checkpoint_prepare("wait") is None
     assert core.checkpoint_state() == (CheckpointState.PREPARED, None)
     assert core.reject_new_requests
     assert _executor_calls(core) == [
+        "kv_connector.supports_checkpoint",
         "synchronize_device",
         "discard",
+        "kv_connector.checkpoint_prepare",
         "checkpoint_prepare",
         "synchronize_device",
     ]
@@ -953,9 +961,112 @@ def test_checkpoint_prepare_then_restore_run_in_order():
     core.checkpoint_restore()
     core.checkpoint_restore()
     assert core.checkpoint_state() == (CheckpointState.RUNNING, None)
-    assert _executor_calls(core) == ["checkpoint_restore", "wake_up"]
+    assert _executor_calls(core) == [
+        "checkpoint_restore",
+        "kv_connector.checkpoint_restore",
+        "wake_up",
+        "get_kv_connector_handshake_metadata",
+    ]
+    engine_id = core.vllm_config.kv_transfer_config.engine_id
+    assert engine_id.startswith("source_") and len(engine_id) == len("source_") + 16
+    core.model_executor.collective_rpc.assert_any_call(
+        "checkpoint_restore", None, (engine_id,), None
+    )
     core.scheduler.set_pause_state.assert_called_with(PauseState.UNPAUSED)
     assert not core.reject_new_requests
+
+
+def test_checkpoint_restore_without_kv_transfer_passes_no_engine_id():
+    """Workers whose `checkpoint_restore` takes no arguments keep working."""
+    core = _pausable_engine_core_proc()
+    scheduler = core.scheduler
+    core.vllm_config = MagicMock(kv_transfer_config=None)
+    core.vllm_config.model_config.checkpoint_release_weights = False
+    core.model_executor.is_sleeping = False
+    core._reset_caches = MagicMock()  # type: ignore[method-assign]
+    core.reject_new_requests = False
+    scheduler.get_kv_connector.return_value = None
+
+    assert core.checkpoint_prepare("wait") is None
+    core.checkpoint_restore()
+
+    core.model_executor.collective_rpc.assert_any_call(
+        "checkpoint_restore", None, (), None
+    )
+
+
+def test_checkpoint_prepare_refuses_unsupported_kv_connector():
+    """A KV connector whose process checkpoint cannot be restored makes the
+    engine refuse to prepare, with nothing paused."""
+    core = _pausable_engine_core_proc()
+    scheduler = core.scheduler
+    core.vllm_config = MagicMock()
+    core.model_executor.is_sleeping = False
+    kv_connector = MagicMock()
+    kv_connector.supports_checkpoint.return_value = False
+    scheduler.get_kv_connector.return_value = kv_connector
+
+    refusal = core.checkpoint_prepare("wait")
+    assert refusal is not None and "does not support process checkpoints" in refusal
+    kv_connector.supports_checkpoint.assert_called_once_with(core.vllm_config)
+    assert core.checkpoint_state() == (CheckpointState.RUNNING, None)
+    scheduler.set_pause_state.assert_not_called()
+
+
+def test_checkpoint_release_weights_discards_then_reloads():
+    """With checkpoint_release_weights, preparing discards the weights after
+    the KV cache, before the external state. Restoring wakes and reloads the
+    weights after the external state and before the KV cache, and scheduling
+    resumes only once both are resident."""
+    core = _pausable_engine_core_proc()
+    scheduler = core.scheduler
+    core.vllm_config = MagicMock()
+    core.vllm_config.model_config.checkpoint_release_weights = True
+    core._reset_caches = MagicMock()  # type: ignore[method-assign]
+    core.reject_new_requests = False
+    scheduler.get_kv_connector.return_value = None
+    executor = core.model_executor
+    sleeping: set[str] = set()
+    type(executor).is_sleeping = property(lambda _: bool(sleeping))
+    executor.discard.side_effect = sleeping.update
+    executor.wake_up.side_effect = sleeping.difference_update
+
+    assert core.checkpoint_prepare("wait") is None
+    assert core.checkpoint_state() == (CheckpointState.PREPARED, None)
+    assert sleeping == {"kv_cache", "weights"}
+    assert [c for c in executor.mock_calls if c[0] == "discard"] == [
+        call.discard(("kv_cache",)),
+        call.discard(("weights",)),
+    ]
+    assert _executor_calls(core) == [
+        "synchronize_device",
+        "discard",
+        "discard",
+        "checkpoint_prepare",
+        "synchronize_device",
+    ]
+
+    executor.reset_mock()
+    scheduler.reset_mock()
+    order: list[str] = []
+    executor.collective_rpc.side_effect = lambda method, *_: order.append(method)
+
+    def wake_up(tags: list[str]) -> None:
+        order.append(f"wake_up {tags}")
+        sleeping.difference_update(tags)
+
+    executor.wake_up.side_effect = wake_up
+    scheduler.set_pause_state.side_effect = lambda state: order.append(str(state))
+    core.checkpoint_restore()
+    assert core.checkpoint_state() == (CheckpointState.RUNNING, None)
+    assert not sleeping
+    assert order == [
+        "checkpoint_restore",
+        "wake_up ['weights']",
+        "reload_weights",
+        "wake_up ['kv_cache']",
+        str(PauseState.UNPAUSED),
+    ]
 
 
 @pytest.mark.parametrize("deferred", [False, True])
@@ -964,6 +1075,7 @@ def test_checkpoint_prepare_fails_on_drain_barrier_error(deferred: bool):
     still rejecting, whether the drain completes at once or later."""
     core = _pausable_engine_core_proc()
     core.vllm_config = MagicMock()
+    core.vllm_config.model_config.checkpoint_release_weights = False
     core.model_executor.is_sleeping = False
     core.model_executor.collective_rpc.side_effect = RuntimeError("device lost")
     core.reject_new_requests = False

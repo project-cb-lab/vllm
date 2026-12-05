@@ -176,7 +176,9 @@ For further details on derenderer APIs, please refer to [this page](derenderer.m
 
 ## Process Checkpoint APIs
 
-For external checkpoint/restore orchestrators, available with `--enable-sleep-mode`. Preparing drains the engine and releases its KV cache and other external state, any number of times. Until `/checkpoint/restore`, new requests get a retryable error and `/health` still returns 200, as while asleep. `--checkpoint-prepare-on-startup` prepares each engine once it starts.
+For external checkpoint/restore orchestrators, available with `--enable-sleep-mode`. Preparing drains the engine and releases its KV cache and other external state, any number of times. Until `/checkpoint/restore`, new requests get a retryable error and `/health` still returns 200, as while asleep. `--checkpoint-prepare-on-startup` prepares each engine once it starts. With a KV connector, the engine prepares only if the connector supports it. `NixlConnector` in pull mode needs `--checkpoint-prepare-on-startup`. Each restore appends a random suffix to the KV engine id, so restored replicas get distinct `remote_engine_id` values.
+
+On CUDA, `OffloadingConnector` supports native CPU and tiered offloading, including P2P. With `--checkpoint-prepare-on-startup`, the host KV region and secondary tiers are first created on restore. Preparing a serving replica releases them. Each restore starts with an empty CPU tier and reopens its peer connections. HiSparse uses a separate host pool and does not support this lifecycle.
 
 - `/checkpoint/prepare` - Start preparing, draining with `?mode=wait` (default), `abort` or `keep`; 200 once started or already preparing, 400 if the engine cannot prepare now
 - `/checkpoint/status` - Return the state: 200 once prepared, 503 until then, 500 after a failure

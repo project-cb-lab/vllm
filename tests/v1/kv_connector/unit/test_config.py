@@ -8,7 +8,9 @@ import sys
 import pytest
 
 from vllm.config import (
+    AttentionConfig,
     CacheConfig,
+    HiSparseConfig,
     KVTransferConfig,
     ParallelConfig,
     VllmConfig,
@@ -112,6 +114,7 @@ def _build_config(
     kv_connector_extra_config: dict | None = None,
     enable_sleep_mode: bool = False,
     enable_cumem_allocator: bool = False,
+    checkpoint_prepare_on_startup: bool = False,
 ) -> VllmConfig:
     """Build a VllmConfig that exercises _verify_kv_transfer_compat without
     requiring a real model (avoids HF downloads in CI)."""
@@ -127,10 +130,12 @@ def _build_config(
         else None
     )
     cfg = VllmConfig.__new__(VllmConfig)
+    cfg.attention_config = AttentionConfig()
     cfg.kv_transfer_config = kv_transfer_config
     cfg.model_config = SimpleNamespace(
         enable_sleep_mode=enable_sleep_mode,
         enable_cumem_allocator=(enable_cumem_allocator or enable_sleep_mode),
+        checkpoint_prepare_on_startup=checkpoint_prepare_on_startup,
     )
     cfg._verify_kv_transfer_compat()
     return cfg
@@ -185,6 +190,71 @@ def test_sleep_mode_refuses_unsupported_kv_connector(
             kv_connector_extra_config=extra_config,
             enable_sleep_mode=True,
         )
+
+
+_NIXL = {"kv_connector": "NixlConnector", "kv_role": "kv_both"}
+_OFFLOAD = {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"}
+_MOONCAKE = {"kv_connector": "MooncakeConnector", "kv_role": "kv_both"}
+
+
+@pytest.mark.parametrize(
+    "kv_connector,extra_config,prepare_on_startup,supported",
+    [
+        ("NixlConnector", None, True, True),
+        # UCX state from an agent created before capture breaks the restore.
+        ("NixlConnector", None, False, False),
+        ("MooncakeConnector", None, True, False),
+        ("MultiConnector", {"connectors": [_NIXL]}, True, True),
+        ("MultiConnector", {"connectors": [_NIXL, _OFFLOAD]}, True, True),
+        ("MultiConnector", {"connectors": [_NIXL, _MOONCAKE]}, True, False),
+    ],
+)
+def test_kv_connectors_opt_in_to_process_checkpoints(
+    kv_connector, extra_config, prepare_on_startup, supported
+):
+    """The engine prepares only with connectors whose checkpoint restores; a
+    MultiConnector needs every child to."""
+    config = _build_config(
+        kv_connector=kv_connector,
+        kv_connector_extra_config=extra_config,
+        enable_sleep_mode=True,
+        checkpoint_prepare_on_startup=prepare_on_startup,
+    )
+    connector_cls = KVConnectorFactory.get_connector_class(config.kv_transfer_config)
+    assert connector_cls.supports_checkpoint(config) == supported
+
+
+_P2P_TIER = {
+    "spec_name": "TieringOffloadingSpec",
+    "secondary_tiers": [{"type": "p2p"}],
+}
+
+
+@pytest.mark.parametrize(
+    "extra_config,cuda,hisparse,supported",
+    [
+        (None, True, False, True),
+        ({"spec_name": "TieringOffloadingSpec"}, True, False, True),
+        (_P2P_TIER, True, False, True),
+        (_P2P_TIER, False, False, False),
+        (None, True, True, False),
+    ],
+)
+def test_offloading_connector_opts_in_to_process_checkpoints(
+    extra_config, cuda, hisparse, supported, monkeypatch
+):
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: cuda)
+    config = _build_config(
+        kv_connector="OffloadingConnector",
+        kv_connector_extra_config=extra_config,
+        enable_sleep_mode=True,
+    )
+    if hisparse:
+        config.attention_config.hisparse_config = HiSparseConfig()
+    connector_cls = KVConnectorFactory.get_connector_class(config.kv_transfer_config)
+    assert connector_cls.supports_checkpoint(config) == supported
 
 
 def test_mooncake_store_supports_sleep_with_explicit_rdma(monkeypatch, tmp_path):
