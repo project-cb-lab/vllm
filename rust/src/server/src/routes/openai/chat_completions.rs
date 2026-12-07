@@ -2104,6 +2104,7 @@ mod tests {
             Ok(ChatEvent::Start {
                 prompt_token_ids: vec![].into(),
                 prompt_logprobs: None,
+                prompt_cache_usage: Default::default(),
             }),
             Ok(ChatEvent::BlockDelta {
                 index: 0,
