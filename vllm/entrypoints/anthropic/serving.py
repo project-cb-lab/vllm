@@ -700,6 +700,19 @@ class AnthropicServingMessages(OpenAIServingChat):
                 }
             )
 
+    @staticmethod
+    def _is_prefill(messages: list) -> bool:
+        if not messages or messages[-1].role != "assistant":
+            return False
+        content = messages[-1].content
+        if isinstance(content, str):
+            return bool(content)
+        # continue_final_message cuts the prompt after the message text, which
+        # drops the tool calls a chat template renders after it.
+        if any(block.type == "tool_use" for block in content):
+            return False
+        return any(block.type == "text" and block.text for block in content)
+
     @classmethod
     def _build_base_request(
         cls,
@@ -707,16 +720,23 @@ class AnthropicServingMessages(OpenAIServingChat):
         openai_messages: list[dict[str, Any]],
     ) -> ChatCompletionRequest:
         """Build base ChatCompletionRequest."""
+        # A final assistant message with text and no tool_use is a prefill:
+        # the model continues it instead of starting a new turn.
+        prefill = cls._is_prefill(anthropic_request.messages)
         if isinstance(anthropic_request, AnthropicCountTokensRequest):
             return _CountTokensChatRequest(
                 model=anthropic_request.model,
                 messages=openai_messages,
+                add_generation_prompt=not prefill,
+                continue_final_message=prefill,
                 chat_template_kwargs=anthropic_request.chat_template_kwargs,
             )
 
         return ChatCompletionRequest(
             model=anthropic_request.model,
             messages=openai_messages,
+            add_generation_prompt=not prefill,
+            continue_final_message=prefill,
             max_tokens=anthropic_request.max_tokens,
             max_completion_tokens=anthropic_request.max_tokens,
             stop=anthropic_request.stop_sequences,
