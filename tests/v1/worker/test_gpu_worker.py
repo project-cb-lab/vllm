@@ -105,31 +105,44 @@ def test_sleep_preservation_allows_empty_draft_but_rejects_target_typo(
         worker._discardable_parameters(target)
 
 
-def test_load_model_preserves_compiled_graphs_at_runtime(monkeypatch):
-    """Profiling must use serving's thread count to keep Dynamo guards valid."""
-    from torch._dynamo.testing import CompileCounter
-
+def _loading_worker(monkeypatch, load_model, release_weight_page_cache=False):
+    """A namespace that `Worker.load_model` can run on without a device."""
     from vllm.model_executor.model_loader.weight_cache.utils import (
         ExternalWeightCharges,
     )
 
-    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
     # No PP group here; "auto" would set up a PP transport.
     monkeypatch.setenv("VLLM_PP_TRANSPORT", "nccl")
     monkeypatch.setattr(gpu_worker, "has_ec_transfer", lambda: False)
     monkeypatch.setattr(
         gpu_worker, "set_current_vllm_config", lambda config: nullcontext()
     )
-    loading_threads = []
-    worker = SimpleNamespace(
-        vllm_config=SimpleNamespace(weight_transfer_config=None),
+    return SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            load_config=SimpleNamespace(
+                release_weight_page_cache=release_weight_page_cache
+            ),
+            weight_transfer_config=None,
+        ),
         model_runner=SimpleNamespace(
-            load_model=lambda **kwargs: loading_threads.append(torch.get_num_threads()),
+            load_model=load_model,
             intermediate_tensors=None,
         ),
         _maybe_get_memory_pool_context=lambda **kwargs: nullcontext(),
         _scoped_allocator_max_split=lambda **kwargs: nullcontext(),
         _external_weight_charges=ExternalWeightCharges(),
+    )
+
+
+def test_load_model_preserves_compiled_graphs_at_runtime(monkeypatch):
+    """Profiling must use serving's thread count to keep Dynamo guards valid."""
+    from torch._dynamo.testing import CompileCounter
+
+    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    loading_threads = []
+    worker = _loading_worker(
+        monkeypatch,
+        load_model=lambda **kwargs: loading_threads.append(torch.get_num_threads()),
     )
     original_threads = torch.get_num_threads()
     try:
@@ -146,6 +159,53 @@ def test_load_model_preserves_compiled_graphs_at_runtime(monkeypatch):
         assert counter.frame_count == 1
     finally:
         torch.set_num_threads(original_threads)
+
+
+@pytest.mark.parametrize(
+    ("load_dummy_weights", "expected"),
+    [(False, ["load", "barrier", "release"]), (True, ["load"])],
+)
+def test_page_cache_release_waits_for_every_rank(
+    monkeypatch, load_dummy_weights, expected
+):
+    """A rank drops the checkpoint pages only after every rank has loaded, so a
+    slower rank keeps the pages it prefetched; dummy weights read no checkpoint
+    and skip the barrier."""
+    log: list[str] = []
+    monkeypatch.setattr(
+        gpu_worker,
+        "get_world_group",
+        lambda: SimpleNamespace(barrier=lambda: log.append("barrier")),
+    )
+    monkeypatch.setattr(
+        gpu_worker, "release_checkpoint_page_cache", lambda: log.append("release")
+    )
+    worker = _loading_worker(
+        monkeypatch,
+        load_model=lambda **kwargs: log.append("load"),
+        release_weight_page_cache=True,
+    )
+    gpu_worker.Worker.load_model(worker, load_dummy_weights=load_dummy_weights)
+    assert log == expected
+
+
+def test_weight_reload_releases_the_checkpoint_page_cache(monkeypatch):
+    """A reload from disk records the files it reads; they are released after
+    the reload instead of staying cached for the life of the process."""
+    log: list[str] = []
+    monkeypatch.setattr(
+        gpu_worker, "release_checkpoint_page_cache", lambda: log.append("release")
+    )
+    worker = object.__new__(gpu_worker.Worker)
+    worker.vllm_config = SimpleNamespace(
+        load_config=SimpleNamespace(release_weight_page_cache=True)
+    )
+    worker.model_runner = SimpleNamespace(
+        reload_weights=lambda *args: log.append("reload")
+    )
+    with patch.object(gpu_worker, "set_current_vllm_config", nullcontext):
+        worker.reload_weights(is_checkpoint_format=False)
+    assert log == ["reload", "release"]
 
 
 @pytest.mark.skipif(
@@ -991,7 +1051,9 @@ def _weight_update_worker(
         reload_weights=lambda *args: log.append("reload"),
     )
     worker = object.__new__(Worker)
-    worker.vllm_config = None
+    worker.vllm_config = SimpleNamespace(
+        load_config=SimpleNamespace(release_weight_page_cache=False)
+    )
     worker.model_runner = runner
     worker._kv_cache_reclaimable = reclaimable
     return worker
