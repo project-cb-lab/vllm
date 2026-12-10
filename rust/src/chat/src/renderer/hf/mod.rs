@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::collections::HashMap;
+use std::sync::Once;
 
 use serde::Serialize;
 use serde_json::Value as JsonValue;
@@ -17,7 +18,7 @@ use self::format::{
 };
 use self::template::{CompiledChatTemplate, TemplateContext, request_template_fuel};
 use super::{ChatRenderer, RenderedPrompt, tool_call_arguments_or_empty};
-use crate::error::Result;
+use crate::error::{Result, bail_invalid_continue_final_message, invalid_continue_final_message};
 use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatRequest};
 use crate::{
     AssistantContentBlock, AssistantMessageExt, ChatTool, Error, LoadModelBackendsOptions,
@@ -233,7 +234,8 @@ impl HfChatRenderer {
             .chat_template
             .as_ref()
             .map(|template| self.compile_template(template.clone(), self.request_template_fuel))
-            .transpose()?;
+            .transpose()
+            .map_err(request_template_error)?;
         let model_template = if request.tools().is_empty() {
             None
         } else {
@@ -255,6 +257,24 @@ impl HfChatRenderer {
     ) -> Result<RenderedPrompt> {
         let lowered = effective_template.developer_role().lower(&request.messages);
         let content_format = effective_template.content_format_for(&lowered);
+        // Like Python: templates such as GLM-5.3's render tool_reference parts
+        // (tool search results) from `tools`; others drop them or fail on them,
+        // so reject the request and let clients such as Claude Code retry
+        // without tool search. The `string` format renders the tool's name.
+        if content_format == ChatTemplateContentFormat::OpenAi
+            && !effective_template.renders_tool_reference()
+            && lowered.iter().any(|message| message.tool_references().next().is_some())
+        {
+            static TOOL_REFERENCE_HINT_ONCE: Once = Once::new();
+            TOOL_REFERENCE_HINT_ONCE.call_once(|| {
+                warn!(
+                    "Rejected a request with tool_reference content (tool search results): the \
+                     chat template does not render it. Pass a chat template that does with \
+                     --chat-template to support tool search."
+                )
+            });
+            return Err(Error::ToolReferenceNotRendered);
+        }
         let mut messages =
             to_template_messages(&lowered, content_format, self.multimodal.as_ref())?;
 
@@ -290,11 +310,9 @@ impl HfChatRenderer {
                 template_kwargs: Some(&effective_template_kwargs),
                 special_tokens: self.special_tokens.as_ref(),
             })
-            .map_err(|error| match error.thrown_message() {
-                Some(message) => Error::ChatTemplateThrown {
-                    message: message.to_owned(),
-                },
-                None => Error::ChatTemplate(error.to_report_string()),
+            .map_err(|error| Error::ChatTemplateRender {
+                message: (error.thrown_message().map(str::to_owned))
+                    .unwrap_or_else(|| error.to_report_string()),
             })?;
 
         let prompt = match &final_message_text {
@@ -324,6 +342,16 @@ impl ChatRenderer for HfChatRenderer {
 
     fn renders_request_chat_template(&self) -> bool {
         true
+    }
+}
+
+/// A request's own chat template that fails to compile blames
+/// `chat_template`, where the model's template failing to compile is this
+/// process's error.
+fn request_template_error(error: Error) -> Error {
+    match error {
+        Error::ChatTemplate(message) => Error::InvalidRequestChatTemplate { message },
+        error => error,
     }
 }
 
@@ -653,10 +681,9 @@ fn append_continue_final_message_tag(message: &mut TemplateMessage<'_>) -> Resul
         }),
     };
     let text = text.ok_or_else(|| {
-        Error::ChatTemplate(
+        invalid_continue_final_message!(
             "continue_final_message is set but there is no text to continue \
              in the final message"
-                .to_string(),
         )
     })?;
 
@@ -676,13 +703,13 @@ fn truncate_prompt_at_continue_final_message_tag(
         .rfind(CONTINUE_FINAL_MESSAGE_TAG.trim_end())
         .filter(|_| rendered.contains(final_message_text.trim()));
     let Some(tag_loc) = tag_loc else {
-        return Err(Error::ChatTemplate(format!(
+        bail_invalid_continue_final_message!(
             "continue_final_message is set but the final message does not appear \
              in the prompt after applying the chat template! This can happen if \
              the chat template deletes portions of the final message. Final \
              message to continue: {}",
             final_message_text.trim(),
-        )));
+        );
     };
 
     if rendered[tag_loc..].starts_with(CONTINUE_FINAL_MESSAGE_TAG) {
@@ -697,7 +724,7 @@ fn truncate_prompt_at_continue_final_message_tag(
     Ok(rendered)
 }
 
-fn to_template_tools(tools: &[ChatTool]) -> Vec<TemplateTool> {
+pub(super) fn to_template_tools(tools: &[ChatTool]) -> Vec<TemplateTool> {
     tools
         .iter()
         .map(|tool| TemplateTool {
@@ -718,7 +745,7 @@ mod tests {
     use std::collections::HashMap;
 
     use expect_test::expect;
-    use serde_json::Value;
+    use serde_json::{Value, json};
     use thiserror_ext::AsReport as _;
     use vllm_text::Prompt;
     use vllm_text::backend::hf::{HfSpecialTokens, NamedSpecialToken};
@@ -730,7 +757,7 @@ mod tests {
         ChatContentPart, ChatMessage, ChatRequest, ChatRole, ChatTool, ChatToolChoice,
         GenerationPromptMode, ResolvedToolContext,
     };
-    use crate::{AssistantContentBlock, ChatRenderer, Error, Result};
+    use crate::{AssistantContentBlock, ChatRenderer, Error, ErrorKind, InputAudioFormat, Result};
 
     const QWEN3_0_6B_TEMPLATE: &str = include_str!("../../../tests/templates/qwen3.jinja");
     const QWEN3_5_0_8B_TEMPLATE: &str = include_str!("../../../tests/templates/qwen35.jinja");
@@ -850,7 +877,7 @@ mod tests {
     fn audio_request() -> ChatRequest {
         sample_request(vec![ChatMessage::user(vec![
             ChatContentPart::text("a"),
-            ChatContentPart::input_audio("dGVzdA==", Some("wav".to_string())),
+            ChatContentPart::input_audio("dGVzdA==", Some(InputAudioFormat::Wav)),
             ChatContentPart::audio_url("https://example.com/demo.mp3"),
             ChatContentPart::text("b"),
         ])])
@@ -1215,7 +1242,11 @@ mod tests {
         )
         .unwrap_err();
 
-        assert!(matches!(error, Error::ChatTemplate(_)));
+        assert!(matches!(error, Error::InvalidContinueFinalMessage { .. }));
+        assert_eq!(
+            error.kind(),
+            ErrorKind::invalid_param("continue_final_message")
+        );
     }
 
     #[test]
@@ -1229,10 +1260,10 @@ mod tests {
         .unwrap_err();
 
         assert!(
-            matches!(&error, Error::ChatTemplateThrown { message } if message == "No user query found in messages."),
+            matches!(&error, Error::ChatTemplateRender { message } if message == "No user query found in messages."),
             "expected an exception thrown by the template, got: {error:?}"
         );
-        assert!(error.is_request_validation_error());
+        assert!(error.kind().is_invalid_request());
     }
 
     #[test]
@@ -1280,27 +1311,8 @@ mod tests {
                 ],
                 "call_1",
             ),
-            ChatMessage::tool_response(
-                vec![
-                    ChatContentPart::text("x"),
-                    ChatContentPart::tool_reference("get_weather"),
-                ],
-                "call_1",
-            ),
         ];
-        let weather = ChatTool {
-            name: "get_weather".to_string(),
-            description: None,
-            parameters: serde_json::json!({"type": "object"}),
-            strict: None,
-            defer_loading: Some(true),
-        };
-        let tool_context = ResolvedToolContext::new(&messages, vec![weather], None, true).unwrap();
-        let request = ChatRequest {
-            messages,
-            tool_context,
-            ..sample_request(Vec::new())
-        };
+        let request = sample_request(messages);
         let template = "{% for m in messages %}{{ m.content | tojson }}\n{% endfor %}";
         let rendered: String = [
             ChatTemplateContentFormatOption::String,
@@ -1326,15 +1338,63 @@ mod tests {
             "x\ny"
             "x"
             "x\n<image>"
-            "x\nget_weather"
             OpenAi:
             [{"type": "text", "text": "a"}, {"type": "text", "text": ""}, {"type": "text", "text": "b"}]
             []
             "x\ny"
             "x"
             [{"type": "text", "text": "x"}, {"type": "image"}]
-            [{"type": "text", "text": "x"}, {"type": "tool_reference", "name": "get_weather"}]
         "#]].assert_eq(&rendered);
+    }
+
+    /// Like Python: a tool search result's `tool_reference` part reaches an
+    /// `openai`-format template only if the template renders the part type,
+    /// and the `string` format renders the tool's name.
+    #[test]
+    fn tool_references_need_a_template_that_renders_them() {
+        let messages = vec![ChatMessage::tool_response(
+            vec![
+                ChatContentPart::text("x"),
+                ChatContentPart::tool_reference("get_weather"),
+            ],
+            "call_1",
+        )];
+        let weather = ChatTool {
+            name: "get_weather".to_string(),
+            description: None,
+            parameters: serde_json::json!({"type": "object"}),
+            strict: None,
+            defer_loading: Some(true),
+        };
+        let tool_context = ResolvedToolContext::new(&messages, vec![weather], None, true).unwrap();
+        let request = ChatRequest {
+            messages,
+            tool_context,
+            ..sample_request(Vec::new())
+        };
+        let renders = "{% for p in messages[0].content %}{% if p.type == 'tool_reference' %}\
+                       REF:{{ p.name }}{% endif %}{% endfor %}";
+        let skips = "{% for m in messages %}{{ m.content | tojson }}{% endfor %}";
+        let prompt = |template, content_format| {
+            render_mm(template, &request, content_format)
+                .map(|rendered| rendered.prompt.into_text().unwrap())
+        };
+
+        assert_eq!(
+            prompt(renders, ChatTemplateContentFormatOption::OpenAi).unwrap(),
+            "REF:get_weather"
+        );
+        assert_eq!(
+            prompt(skips, ChatTemplateContentFormatOption::String).unwrap(),
+            r#""x\nget_weather""#
+        );
+        let error = prompt(skips, ChatTemplateContentFormatOption::OpenAi).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            crate::error::ErrorKind::invalid_param("messages")
+        );
+        expect!["This model's chat template does not support tool search results (tool_reference content). Disable tool search in the client; for Claude Code, set ENABLE_TOOL_SEARCH=false."]
+            .assert_eq(&error.to_report_string());
     }
 
     #[test]
@@ -1490,13 +1550,53 @@ mod tests {
 
         let error = renderer.render(&request).unwrap_err();
         assert!(matches!(error, Error::UntrustedRequestChatTemplate));
-        assert!(error.is_request_validation_error());
+        assert!(error.kind().is_invalid_request());
 
         request.chat_options.chat_template = None;
         assert_eq!(
             renderer.render(&request).unwrap().prompt.into_text().unwrap(),
             "hello"
         );
+    }
+
+    /// A request template that does not compile is the request's error, as
+    /// Python answers a Jinja `TemplateError` with 400; the same template as
+    /// the model's own fails the renderer at load instead.
+    #[test]
+    fn malformed_request_template_is_a_request_error() {
+        let mut request = sample_request(vec![ChatMessage::text(ChatRole::User, "hi")]);
+        request.chat_options.chat_template = Some("{% if %}".to_string());
+
+        let error = render(None, &request).unwrap_err();
+
+        assert!(
+            matches!(error, Error::InvalidRequestChatTemplate { .. }),
+            "expected an invalid request template, got: {error:?}"
+        );
+        assert_eq!(error.kind(), ErrorKind::invalid_param("chat_template"));
+        let error = render(Some("{% if %}"), &sample_request(vec![])).unwrap_err();
+        assert!(matches!(error, Error::ChatTemplate(_)));
+        assert_eq!(error.kind(), ErrorKind::Internal);
+    }
+
+    /// A template that fails while rendering is the request's error without
+    /// a `param`, whether the model or the request supplied it, as Python
+    /// answers a Jinja `TemplateError` with 400.
+    #[test]
+    fn template_render_failure_is_a_request_error() {
+        let template = "{{ messages[0].content | no_such_filter }}";
+        let mut request = sample_request(vec![ChatMessage::text(ChatRole::User, "hi")]);
+        let model_error = render(Some(template), &request).unwrap_err();
+        request.chat_options.chat_template = Some(template.to_string());
+        let request_error = render(None, &request).unwrap_err();
+
+        for error in [model_error, request_error] {
+            assert!(
+                matches!(error, Error::ChatTemplateRender { .. }),
+                "{error:?}"
+            );
+            assert_eq!(error.kind(), ErrorKind::invalid_request(), "{error:?}");
+        }
     }
 
     #[test]
@@ -1508,7 +1608,7 @@ mod tests {
         assert!(render(Some(template), &request).is_ok());
 
         request.chat_options.chat_template = Some(template.to_string());
-        let Err(Error::ChatTemplate(message)) = render(None, &request) else {
+        let Err(Error::ChatTemplateRender { message }) = render(None, &request) else {
             panic!("expected the request template to run out of fuel");
         };
         expect!["chat template exceeded its fuel budget; adjust VLLM_CHAT_TEMPLATE_FUEL to override: engine ran out of fuel (in chat:1)"].assert_eq(&message);
@@ -1623,29 +1723,43 @@ mod tests {
             .chat_options
             .template_kwargs
             .insert("enable_thinking".to_string(), Value::Bool(true));
-        request.chat_options.template_kwargs.extend([
-            ("reasoning_effort".to_string(), Value::Null),
-            ("mode".to_string(), Value::String("auto".to_string())),
-        ]);
 
         let renderer = HfChatRenderer::new(
-            Some(
-                "{{ enable_thinking }}|{{ default_only }}|{{ reasoning_effort is none }}|{{ mode }}"
-                    .to_string(),
-            ),
+            Some("{{ enable_thinking }}|{{ default_only }}".to_string()),
             HashMap::from([
                 ("enable_thinking".to_string(), Value::Bool(false)),
                 ("default_only".to_string(), Value::String("x".to_string())),
-                ("reasoning_effort".to_string(), Value::String("medium".to_string())),
-                ("mode".to_string(), Value::String("strict".to_string())),
-            ]), None,
+            ]),
+            None,
             ChatTemplateContentFormatOption::Auto,
         )
         .unwrap();
 
         let rendered = renderer.render(&request).unwrap().prompt;
 
-        assert_eq!(rendered, Prompt::Text("True|x|True|auto".to_string()));
+        assert_eq!(rendered, Prompt::Text("True|x".to_string()));
+    }
+
+    #[test]
+    fn chat_template_request_fields_override_template_kwargs() {
+        let renderer = HfChatRenderer::new(
+            Some("{{ documents[0].title }}|{{ add_generation_prompt }}".to_string()),
+            HashMap::new(),
+            None,
+            ChatTemplateContentFormatOption::Auto,
+        )
+        .unwrap();
+        let mut request = sample_request(vec![ChatMessage::text(ChatRole::User, "hello")]);
+        request.chat_options.template_kwargs = HashMap::from([
+            ("documents".to_string(), json!([{"title": "nested"}])),
+            ("add_generation_prompt".to_string(), json!(false)),
+        ]);
+        let render = |request: &ChatRequest| renderer.render(request).unwrap().prompt;
+
+        // Like Python's `merge_kwargs`, an unset request field leaves the kwarg.
+        assert_eq!(render(&request), Prompt::Text("nested|True".to_string()));
+        request.documents = Some(vec![[("title".to_string(), "top".to_string())].into()]);
+        assert_eq!(render(&request), Prompt::Text("top|True".to_string()));
     }
 
     #[test]

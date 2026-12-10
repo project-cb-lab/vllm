@@ -20,6 +20,7 @@ from vllm.renderers.hf import (
     _detect_developer_role_support,
     _ensure_prompt_embeds_placeholder_token,
     _get_hf_base_chat_template_params,
+    _hf_chat_template_kwargs,
     _template_error_reason,
     _try_extract_ast,
     resolve_chat_template,
@@ -27,6 +28,7 @@ from vllm.renderers.hf import (
     resolve_chat_template_kwargs,
     safe_apply_chat_template,
 )
+from vllm.renderers.params import ChatParams
 from vllm.tokenizers import get_tokenizer
 
 from ..models.registry import HF_EXAMPLE_MODELS
@@ -36,6 +38,22 @@ EXAMPLES_DIR = VLLM_PATH / "examples"
 
 chatml_jinja_path = VLLM_PATH / "examples/template_chatml.jinja"
 assert chatml_jinja_path.exists()
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("tokenize", False),
+        ("padding", False),
+        ("max_length", 8),
+        ("tokenizer_kwargs", {}),
+    ],
+)
+def test_reject_request_tokenizer_options(key, value):
+    with pytest.raises(VLLMValidationError, match=key) as exc:
+        HfRenderer.validate_request_chat_template_kwargs({key: value})
+    assert exc.value.parameter == "chat_template_kwargs"
+
 
 # Define models, templates, and their corresponding expected outputs
 MODEL_TEMPLATE_GENERATION_OUTPUT = [
@@ -632,7 +650,6 @@ def test_resolve_content_format_fallbacks(model, expected_format):
         ("template_falcon_180b.jinja", "string"),
         ("template_falcon.jinja", "string"),
         ("template_inkbot.jinja", "string"),
-        ("template_teleflm.jinja", "string"),
         ("pooling/embed/template/dse_qwen2_vl.jinja", "openai"),
         ("pooling/embed/template/vlm2vec_phi3v.jinja", "openai"),
         ("pooling/embed/template/vlm2vec_qwen2vl.jinja", "openai"),
@@ -986,6 +1003,80 @@ SYSTEM_FIRST_TEMPLATE = (
 )
 
 
+# Like Muse Spark's template: renders text parts and skips unknown part types.
+TEXT_PARTS_TEMPLATE = (
+    "{% for message in messages %}"
+    "{{'<|im_start|>' + message['role'] + '\\n'}}"
+    "{% if message['content'] is string %}{{ message['content'] }}"
+    "{% else %}{% for part in message['content'] %}"
+    "{% if part['type'] == 'text' %}{{ part['text'] }}{% endif %}"
+    "{% endfor %}{% endif %}"
+    "{{'<|im_end|>\\n'}}"
+    "{% endfor %}"
+)
+
+TOOL_REFERENCE_TEMPLATE = TEXT_PARTS_TEMPLATE.replace(
+    "{% endif %}{% endfor %}",
+    "{% elif part['type'] == 'tool_reference' %}REF:{{ part['name'] }}"
+    "{% endif %}{% endfor %}",
+)
+
+SEARCH_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "jira_add_comment",
+            "description": "Add a comment to a Jira issue.",
+            "parameters": {"type": "object", "properties": {}},
+            "defer_loading": True,
+        },
+    }
+]
+
+
+class TestSafeApplyChatTemplateToolReference:
+    """Claude Code's ToolSearch returns tool_reference parts that name tools.
+    Templates that skip them would show an empty search result, so the request
+    is rejected and Claude Code retries without tool search."""
+
+    @pytest.fixture
+    def model_config(self):
+        return ModelConfig("facebook/opt-125m", tokenizer="facebook/opt-125m")
+
+    @pytest.fixture
+    def tokenizer(self):
+        return get_tokenizer("facebook/opt-125m")
+
+    def _render(self, model_config, tokenizer, chat_template, name):
+        conversation: list[ConversationMessage] = [
+            {
+                "role": "tool",
+                "tool_call_id": "t1",
+                "content": [{"type": "tool_reference", "name": name}],
+            }
+        ]
+        return safe_apply_chat_template(
+            model_config,
+            tokenizer,
+            conversation,
+            tools=SEARCH_TOOLS,
+            chat_template=chat_template,
+            tokenize=False,
+        )
+
+    def test_rejected_when_template_skips_it(self, model_config, tokenizer):
+        with pytest.raises(VLLMValidationError, match="tool search"):
+            self._render(
+                model_config, tokenizer, TEXT_PARTS_TEMPLATE, "jira_add_comment"
+            )
+
+    def test_template_support_preserved(self, model_config, tokenizer):
+        result = self._render(
+            model_config, tokenizer, TOOL_REFERENCE_TEMPLATE, "jira_add_comment"
+        )
+        assert "<|im_start|>tool\nREF:jira_add_comment<|im_end|>" in result
+
+
 EFFORT_VALIDATING_TEMPLATE = (
     "{% if reasoning_effort is defined and "
     "reasoning_effort not in ['xhigh', 'medium', 'low'] %}"
@@ -1069,6 +1160,30 @@ class TestApplyChatTemplateEffortTolerant:
                 tokenize=False,
                 reasoning_effort="high",
             )
+
+
+def test_chat_template_response_format_comes_from_the_request():
+    # A client kwarg of the same name never reaches the template.
+    client_kwargs = {"response_format": "client"}
+    kwargs = _hf_chat_template_kwargs(ChatParams(chat_template_kwargs=client_kwargs))
+    assert "response_format" not in kwargs
+
+    schema = {"type": "object", "properties": {"a": {"type": "integer"}}}
+    request = ChatCompletionRequest(
+        messages=[],
+        response_format={
+            "type": "json_schema",
+            "json_schema": {"name": "a", "schema": schema},
+        },
+    )
+    kwargs = _hf_chat_template_kwargs(
+        ChatParams(
+            chat_template_kwargs=client_kwargs,
+            response_format=request.response_format,
+        )
+    )
+    assert kwargs["response_format"]["type"] == "json_schema"
+    assert kwargs["response_format"]["json_schema"]["schema"] == schema
 
 
 def test_template_error_reason_prefers_template_error():

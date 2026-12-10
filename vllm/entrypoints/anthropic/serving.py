@@ -9,10 +9,10 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from typing import Any, Literal, get_args
 
-import jinja2
+import transformers.utils.chat_template_utils as hf_chat_utils
 from fastapi import Request
 
 from vllm.config import ModelConfig
@@ -54,15 +54,22 @@ from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.serve.engine.protocol import ErrorInfo, ErrorResponse, UsageInfo
 from vllm.entrypoints.serve.exception_handling.utils import sanitize_message
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
+from vllm.exceptions import VLLMValidationError
+from vllm.inputs import EngineInput
 from vllm.logger import init_logger
-from vllm.renderers.chat_utils import ChatTemplateContentFormatOption
-from vllm.renderers.hf import HfRenderer, resolve_chat_template
+from vllm.renderers.chat_utils.types import ConversationMessage
+from vllm.renderers.hf import HfRenderer
 from vllm.renderers.inputs.preprocess import (
     extract_prompt_components,
     parse_dec_only_prompt,
 )
 from vllm.renderers.online_renderer import OnlineRenderer
-from vllm.renderers.params import ChatParams, TokenizeParams
+from vllm.renderers.params import (
+    ChatParams,
+    TokenizeParams,
+    apply_max_tokenize_tokens,
+    resolve_max_tokenize_tokens,
+)
 
 logger = init_logger(__name__)
 
@@ -81,7 +88,10 @@ class _CountTokensChatRequest(ChatCompletionRequest):
     """Chat request rendered by count_tokens, which counts prompts longer than
     max_model_len instead of rejecting them, like /tokenize."""
 
-    def build_tok_params(self, model_config: ModelConfig) -> TokenizeParams:
+    def build_tok_params(
+        self,
+        model_config: ModelConfig,
+    ) -> TokenizeParams:
         return TokenizeParams(
             max_total_tokens=None,
             max_output_tokens=0,
@@ -248,8 +258,6 @@ class AnthropicServingMessages(OpenAIServingChat):
         *,
         online_renderer: "OnlineRenderer",
         request_logger: RequestLogger | None,
-        chat_template: str | None,
-        chat_template_content_format: ChatTemplateContentFormatOption,
         return_tokens_as_token_ids: bool = False,
         reasoning_parser: str = "",
         enable_auto_tools: bool = False,
@@ -259,8 +267,8 @@ class AnthropicServingMessages(OpenAIServingChat):
         enable_force_include_usage: bool = False,
         enable_log_outputs: bool = False,
         enable_log_deltas: bool = True,
-        default_chat_template_kwargs: dict[str, Any] | None = None,
         disabled_thinking_effort: AnthropicDisabledThinkingEffortOption = "auto",
+        max_tokenize_tokens: int | None = None,
     ):
         super().__init__(
             engine_client=engine_client,
@@ -268,8 +276,6 @@ class AnthropicServingMessages(OpenAIServingChat):
             response_role=response_role,
             online_renderer=online_renderer,
             request_logger=request_logger,
-            chat_template=chat_template,
-            chat_template_content_format=chat_template_content_format,
             return_tokens_as_token_ids=return_tokens_as_token_ids,
             reasoning_parser=reasoning_parser,
             enable_auto_tools=enable_auto_tools,
@@ -279,38 +285,35 @@ class AnthropicServingMessages(OpenAIServingChat):
             enable_force_include_usage=enable_force_include_usage,
             enable_log_outputs=enable_log_outputs,
             enable_log_deltas=enable_log_deltas,
-            default_chat_template_kwargs=default_chat_template_kwargs,
         )
         self._merge_inline_system = self._should_merge_inline_system(online_renderer)
         self.disabled_thinking_effort_resolver = DisabledThinkingEffortResolver(
             online_renderer, disabled_thinking_effort
         )
+        self.max_tokenize_tokens = resolve_max_tokenize_tokens(
+            max_tokenize_tokens,
+            self.model_config.max_model_len,
+        )
 
     @classmethod
     def _should_merge_inline_system(cls, online_renderer: OnlineRenderer) -> bool:
-        """Probe the chat templates the renderer applies, not the CLI override.
-
-        Both the tool and non-tool templates are checked since they may differ.
-        """
+        """Probe the chat templates the renderer applies, not the CLI override."""
         renderer = online_renderer.renderer
-        tool_variants: tuple[list[dict[str, Any]] | None, ...] = (None, [])
         if renderer.tokenizer is None:
-            merge = True
-        elif not isinstance(renderer, HfRenderer):
-            merge = not cls._renderer_keeps_inline_system(online_renderer)
-        else:
-            merge = any(
-                cls._detect_merge_inline_system(
-                    resolve_chat_template(
-                        renderer.tokenizer,
-                        online_renderer.chat_template,
-                        tools,
-                        model_config=online_renderer.model_config,
-                    )
-                )
+            keeps = False
+        elif online_renderer.use_harmony:
+            # Harmony renders inline system messages in place as developer turns.
+            keeps = True
+        elif isinstance(renderer, HfRenderer):
+            # The tool and non-tool templates may differ.
+            tool_variants: tuple[list[Any] | None, ...] = (None, [])
+            keeps = all(
+                cls._template_keeps_inline_system(renderer.resolve_chat_template(tools))
                 for tools in tool_variants
             )
-        if merge:
+        else:
+            keeps = cls._renderer_keeps_inline_system(online_renderer)
+        if not keeps:
             hint = (
                 " Pass a --chat-template that accepts non-leading system "
                 "messages to avoid this."
@@ -318,65 +321,43 @@ class AnthropicServingMessages(OpenAIServingChat):
                 else ""
             )
             logger.warning_once(
-                "The chat template requires system-first ordering, so inline "
-                "system messages in /v1/messages requests (e.g. Claude Code's "
-                "per-turn reminders) are merged into the leading system prompt. "
+                "The chat template does not keep inline system messages in place, "
+                "so those in /v1/messages requests (e.g. Claude Code's per-turn "
+                "reminders) are merged into the leading system prompt. "
                 "Each new one changes the prompt prefix, so the rest of the "
                 "conversation misses the prefix cache." + hint
             )
-        return merge
+        return not keeps
 
-    @staticmethod
-    def _detect_merge_inline_system(chat_template: str | None) -> bool:
-        """Auto-detect whether the chat template requires system-first ordering.
+    @classmethod
+    def _template_keeps_inline_system(cls, chat_template: str | None) -> bool:
+        """Probe a Jinja chat template.
 
-        Renders a [system, user, system, user] conversation against the
-        template; if it raises (e.g. Qwen's `loop.first` guard), the
-        model needs inline system messages merged into the leading block.
+        Qwen rejects inline system messages, MiniMax-M2 drops them, and
+        DeepSeek-V3.1 hoists them to the top. The template is compiled as
+        `apply_chat_template` compiles it, in an `ImmutableSandboxedEnvironment`,
+        so HF-only syntax such as `{% generation %}` is supported.
         """
         if not chat_template:
-            return True
-        try:
-            env = jinja2.sandbox.ImmutableSandboxedEnvironment(
-                trim_blocks=True,
-                lstrip_blocks=True,
-                extensions=[jinja2.ext.loopcontrols],
-            )
-            env.from_string(chat_template).render(
-                messages=[
-                    {"role": "system", "content": "t"},
-                    {"role": "user", "content": "t"},
-                    {"role": "system", "content": "t"},
-                    {"role": "user", "content": "t"},
-                ],
-                add_generation_prompt=False,
-            )
             return False
-        except Exception:
-            # Non-TemplateError failures (e.g. TypeError from filters on
-            # undefined variables) must not abort server startup.
-            return True
 
-    @staticmethod
-    def _renderer_keeps_inline_system(online_renderer: OnlineRenderer) -> bool:
-        """Probe a non-jinja renderer (e.g. DeepSeek V4.1's encoder).
+        def render(messages: list[Any]) -> str:
+            template = hf_chat_utils._compile_jinja_template(chat_template)
+            return template.render(messages=messages, add_generation_prompt=True)
 
-        Inline system messages must render in order as distinct system turns,
-        and a trailing one must still be followed by the generation prompt.
-        DeepSeek V4 appends their text to the user turn, V3.2 puts it after the
-        generation prompt, and Mistral moves it into the last user turn.
+        return cls._keeps_inline_system(render)
+
+    @classmethod
+    def _renderer_keeps_inline_system(cls, online_renderer: OnlineRenderer) -> bool:
+        """Probe a non-Jinja renderer (e.g. DeepSeek V4.1's encoder).
+
+        DeepSeek V4 appends inline system text to the user turn, V3.2 puts it
+        after the generation prompt, and Mistral moves it into the last user turn.
         """
-        markers = ("SYSA", "USRA", "SYSB", "USRB")
-        messages: list[Any] = [
-            {"role": role, "content": marker}
-            for role, marker in zip(("system", "user") * 2, markers)
-        ]
         renderer = online_renderer.renderer
-        params = ChatParams(
-            chat_template=online_renderer.chat_template,
-            chat_template_content_format=online_renderer.chat_template_content_format,
-            chat_template_kwargs={"add_generation_prompt": True},
-        ).with_defaults(online_renderer.default_chat_template_kwargs)
+        params = renderer.resolve_chat_params(
+            ChatParams(chat_template_kwargs={"add_generation_prompt": True}),
+        )
 
         def render(msgs: list[Any]) -> str:
             _, prompt = renderer.render_messages(msgs, params)
@@ -387,24 +368,54 @@ class AnthropicServingMessages(OpenAIServingChat):
                 text = renderer.get_tokenizer().decode(token_ids or [])
             return text
 
-        def separator(text: str) -> str:
-            return text[text.find(markers[1]) + len(markers[1]) : text.find(markers[2])]
+        return cls._keeps_inline_system(render)
 
+    @staticmethod
+    def _keeps_inline_system(render: Callable[[list[Any]], str]) -> bool:
+        """Whether `render`, which adds the generation prompt, keeps an inline
+        system message in place.
+
+        Rendering `[system, user, system, user]`, the inline system message must:
+        1. appear in order with the other messages;
+        2. get its own turn header, not a blank one or a user one;
+        3. when it is the last message, be followed by the generation prompt.
+        """
+
+        def between(text: str, start: str, end: str) -> str:
+            return text[text.find(start) + len(start) : text.find(end)]
+
+        messages = [
+            {"role": "system", "content": "SYS_A"},
+            {"role": "user", "content": "USR_A"},
+            {"role": "system", "content": "SYS_B"},
+            {"role": "user", "content": "USR_B"},
+        ]
         try:
             full = render(messages)
             trailing = render(messages[:3])
-            as_user = render([*messages[:2], {**messages[2], "role": "user"}])
         except Exception:
             logger.debug("Inline system probe failed", exc_info=True)
             return False
-        positions = [full.find(marker) for marker in markers]
+
+        positions = [full.find(message["content"]) for message in messages]
         if -1 in positions or positions != sorted(positions):
             return False
-        system_separator = separator(full)
-        if not system_separator.strip() or system_separator == separator(as_user):
+
+        system_header = between(full, "USR_A", "SYS_B")
+        if not system_header.strip():
             return False
-        generation_prompt = full[positions[-1] + len(markers[-1]) :]
-        return trailing.endswith(markers[2] + generation_prompt)
+        try:
+            as_user = render([*messages[:2], {"role": "user", "content": "SYS_B"}])
+            user_header = between(as_user, "USR_A", "SYS_B")
+        except Exception:
+            user_header = None  # e.g. Gemma rejects consecutive user turns.
+        if system_header == user_header:
+            return False
+
+        generation_prompt = full[full.find("USR_B") + len("USR_B") :]
+        if not trailing.endswith(generation_prompt):
+            return False
+        return "SYS_B" in trailing.removesuffix(generation_prompt)
 
     @staticmethod
     def _convert_image_source_to_url(source: dict[str, Any]) -> str:
@@ -480,9 +491,8 @@ class AnthropicServingMessages(OpenAIServingChat):
                             continue
                         system_parts.append(block.text)
 
-        # When the template requires system-first ordering, extract inline
-        # system messages from the messages array and merge them into the
-        # top-level block so the template doesn't reject them.
+        # When the template does not keep inline system messages in place,
+        # merge them into the top-level block so they reach the model.
         if merge_inline_system:
             for msg in anthropic_request.messages:
                 if msg.role != "system":
@@ -533,7 +543,7 @@ class AnthropicServingMessages(OpenAIServingChat):
                     openai_messages.append({"role": "system", "content": text})
                 continue
 
-            openai_msg: dict[str, Any] = {"role": msg.role}  # type: ignore
+            openai_msg: dict[str, Any] = {"role": msg.role}
 
             if isinstance(msg.content, str):
                 openai_msg["content"] = msg.content
@@ -569,13 +579,13 @@ class AnthropicServingMessages(OpenAIServingChat):
             openai_msg["reasoning"] = "".join(reasoning_parts)
 
         if tool_calls:
-            openai_msg["tool_calls"] = tool_calls  # type: ignore
+            openai_msg["tool_calls"] = tool_calls
 
         if content_parts:
             if len(content_parts) == 1 and content_parts[0]["type"] == "text":
                 openai_msg["content"] = content_parts[0]["text"]
             else:
-                openai_msg["content"] = content_parts  # type: ignore
+                openai_msg["content"] = content_parts
         elif not tool_calls and not reasoning_parts:
             return
 
@@ -1338,13 +1348,18 @@ class AnthropicServingMessages(OpenAIServingChat):
             merge_inline_system=self._merge_inline_system,
             disabled_thinking_effort=disabled_thinking_effort,
         )
-        result = await self.render_chat_request(chat_req)
+        result = await self.render_chat_request(
+            chat_req,
+            enforce_max_tokenize_tokens=True,
+            skip_mm_cache=True,
+        )
+
         if isinstance(result, ErrorResponse):
             return result
 
         _, engine_inputs = result
 
-        input_tokens = sum(  # type: ignore
+        input_tokens = sum(
             len(engine_input["prompt_token_ids"])  # type: ignore[typeddict-item, misc]
             for engine_input in engine_inputs
             if "prompt_token_ids" in engine_input
@@ -1358,3 +1373,23 @@ class AnthropicServingMessages(OpenAIServingChat):
         )
 
         return response
+
+    async def render_chat_request(
+        self,
+        request: ChatCompletionRequest,
+        tok_params: TokenizeParams | None = None,
+        enforce_max_tokenize_tokens: bool = False,
+        *,
+        skip_mm_cache: bool = False,
+    ) -> tuple[list[ConversationMessage], list[EngineInput]] | ErrorResponse:
+        if enforce_max_tokenize_tokens:
+            try:
+                tok_params = apply_max_tokenize_tokens(
+                    request.build_tok_params(self.model_config),
+                    self.max_tokenize_tokens,
+                )
+            except VLLMValidationError as e:
+                return self.create_error_response(str(e))
+        return await super().render_chat_request(
+            request, tok_params=tok_params, skip_mm_cache=skip_mm_cache
+        )

@@ -43,6 +43,7 @@ from vllm.parser.engine.registered_adapters import (
     MiMoParser,
     MinimaxM2Parser,
     MinimaxM3Parser,
+    MuseParser,
     NemotronV3Parser,
     Plamo3Parser,
     Qwen3Parser,
@@ -1298,6 +1299,74 @@ def _build_ripple(scenario: Scenario, validate: bool = True) -> Sample | None:
     return sample
 
 
+# ── Muse (recipient-routed messages; Glimmer and Spark Open) ─────────────
+
+_MUSE_VOCAB: dict[str, int] = {
+    "<|start|>": 200022,
+    "<|message|>": 200023,
+    "<|eom|>": 200007,
+    "<|eot|>": 200008,
+}
+
+
+def _muse_message(recipient: str, body: list[tuple[str, bool]], end: str):
+    return [(f" to={recipient}", False), ("<|message|>", True), *body, (end, True)]
+
+
+def _muse_segments(scenario: Scenario) -> list[tuple[str, bool]] | None:
+    if scenario.tool_calls == [] or (
+        scenario.content is not None
+        and scenario.tool_calls
+        and not scenario.content.strip()
+    ):
+        # Muse never writes an empty tool message or a whitespace-only update.
+        return None
+    messages: list[list[tuple[str, bool]]] = []
+    if scenario.reasoning is not None:
+        messages.append(_muse_message("self", [(scenario.reasoning, False)], "<|eom|>"))
+    for tc in scenario.tool_calls or []:
+        args = "".join(
+            f'<atem:parameter name="{key}">{_qwen3_arg_value(value)}</atem:parameter>'
+            for key, value in tc.arguments.items()
+        )
+        body = (
+            f'<atem:function_calls><atem:invoke name="{tc.name}">{args}'
+            "</atem:invoke></atem:function_calls>"
+        )
+        messages.append(_muse_message(tc.name, [(body, False)], "<|eom|>"))
+    if scenario.content is not None:
+        # Content before a tool call is a visible update; otherwise the answer.
+        recipient = "commentary" if scenario.tool_calls else "user"
+        end = "<|eom|>" if scenario.tool_calls else "<|eot|>"
+        update = _muse_message(recipient, [(scenario.content, False)], end)
+        messages.insert(1 if scenario.reasoning is not None else 0, update)
+    segs: list[tuple[str, bool]] = []
+    for i, message in enumerate(messages):
+        if i:
+            segs += [("<|start|>", True), ("assistant", False)]
+        segs += message
+    return segs
+
+
+def _build_muse(scenario: Scenario, validate: bool = True) -> Sample | None:
+    segments = _muse_segments(scenario)
+    if segments is None:
+        return None
+    sample = _make_sample(
+        sample_id=f"muse-{scenario.id}",
+        description=scenario.description,
+        vocab=_MUSE_VOCAB,
+        segments=segments,
+        expected_reasoning=scenario.reasoning or "",
+        expected_content=scenario.content,
+        expected_tool_calls=_expected_tc(scenario),
+        tools=_expected_tools(scenario),
+    )
+    if validate:
+        _validate_sample(sample, MuseParser)
+    return sample
+
+
 # ── Granite (JSON-array tool bodies, no reasoning) ───────────────────────
 
 _GRANITE_VOCAB: dict[str, int] = {
@@ -1398,6 +1467,7 @@ _BUILDERS: dict[str, Any] = {
     "kimi_k2": _build_kimi_k2,
     "qwen3": _build_qwen3,
     "mimo": _build_mimo,
+    "muse": _build_muse,
     "step3p5": _build_step3p5,
     "inkling": _build_inkling,
     "plamo3": _build_plamo3,

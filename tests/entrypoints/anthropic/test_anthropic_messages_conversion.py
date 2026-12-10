@@ -61,6 +61,8 @@ from vllm.entrypoints.serve.exception_handling.handlers.validation import (
     validation_exception_handler,
 )
 from vllm.exceptions import VLLMValidationError
+from vllm.renderers import BaseRenderer
+from vllm.renderers.types import ChatTemplateConfig
 
 _convert = AnthropicServingMessages.to_chat_completion_request
 _img_url = AnthropicServingMessages._convert_image_source_to_url
@@ -1464,30 +1466,26 @@ PERMISSIVE_TEMPLATE = (
 
 
 class TestDetectMergeInlineSystem:
-    """Verify _detect_merge_inline_system auto-detection.
-
-    Tests three scenarios:
-    1. Template with system-first guard (e.g. Qwen) → merge needed
-    2. Template without restrictions → no merge, cache-friendly
-    3. No template provided → safe default: merge
-    """
+    """Verify the probes that decide whether inline system messages are kept
+    in place (cache-friendly) or merged into the leading system prompt."""
 
     def test_qwen_template_requires_merge(self):
         """Template with loop.first guard rejects mid-conversation system."""
         assert (
-            AnthropicServingMessages._detect_merge_inline_system(Q35_TEMPLATE) is True
+            AnthropicServingMessages._template_keeps_inline_system(Q35_TEMPLATE)
+            is False
         )
 
     def test_no_restriction_no_merge(self):
         """Template without restriction accepts mid-conversation system."""
         assert (
-            AnthropicServingMessages._detect_merge_inline_system(PERMISSIVE_TEMPLATE)
-            is False
+            AnthropicServingMessages._template_keeps_inline_system(PERMISSIVE_TEMPLATE)
+            is True
         )
 
     def test_no_template_defaults_merge(self):
         """No chat_template → conservative default: merge."""
-        assert AnthropicServingMessages._detect_merge_inline_system(None) is True
+        assert AnthropicServingMessages._template_keeps_inline_system(None) is False
 
     def test_tools_none_check_template_merges(self):
         """OLMo 3-style `tools | tojson` on undefined tools falls back to merge."""
@@ -1495,20 +1493,51 @@ class TestDetectMergeInlineSystem:
             "{% if tools is none %}{% else %}{{ tools | tojson }}{% endif %}"
             "{% for m in messages %}{{ m.content }}{% endfor %}"
         )
-        assert AnthropicServingMessages._detect_merge_inline_system(template) is True
+        assert AnthropicServingMessages._template_keeps_inline_system(template) is False
 
     def test_tools_loop_template_no_merge(self):
         """Hermes-style `for tool in tools` must not raise in the probe."""
         template = (
             "{% for tool in tools %}{{ tool | tojson }}{% endfor %}"
-            "{% for m in messages %}{{ m.content }}{% endfor %}"
+            "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}"
         )
-        assert AnthropicServingMessages._detect_merge_inline_system(template) is False
+        assert AnthropicServingMessages._template_keeps_inline_system(template) is True
+
+    def test_generation_tag_template_no_merge(self):
+        """HF's `{% generation %}` tag (e.g. Muse Spark) must not force a merge."""
+        template = (
+            "{% for m in messages %}{% if m.role == 'assistant' %}"
+            "{% generation %}{{ m.content }}{% endgeneration %}"
+            "{% else %}{{ m.role }}: {{ m.content }}{% endif %}{% endfor %}"
+        )
+        assert AnthropicServingMessages._template_keeps_inline_system(template) is True
+
+    @pytest.mark.parametrize(
+        "template",
+        [
+            # Drops non-leading system messages (e.g. MiniMax-M2).
+            (
+                "{% for m in messages %}{% if m.role != 'system' or loop.first %}"
+                "{{ m.role }}: {{ m.content }}\n{% endif %}{% endfor %}"
+            ),
+            # Hoists all system messages to the top (e.g. DeepSeek-V3.1).
+            (
+                "{% for m in messages if m.role == 'system' %}{{ m.content }}\n"
+                "{% endfor %}{% for m in messages if m.role != 'system' %}"
+                "{{ m.role }}: {{ m.content }}\n{% endfor %}"
+            ),
+        ],
+        ids=["dropped", "hoisted"],
+    )
+    def test_misplaced_inline_system_merges(self, template):
+        """Templates that render without error but misplace inline system
+        messages must merge them, or Claude Code's reminders are lost."""
+        assert AnthropicServingMessages._template_keeps_inline_system(template) is False
 
     def test_non_template_error_defaults_merge(self):
         """A non-TemplateError render failure must not abort startup."""
         template = "{{ undefined_var | tojson }}"
-        assert AnthropicServingMessages._detect_merge_inline_system(template) is True
+        assert AnthropicServingMessages._template_keeps_inline_system(template) is False
 
     @pytest.mark.parametrize(
         ("resolved", "expected"),
@@ -1524,18 +1553,12 @@ class TestDetectMergeInlineSystem:
         import vllm.entrypoints.anthropic.serving as serving_mod
         from vllm.renderers.hf import HfRenderer
 
-        monkeypatch.setattr(
-            serving_mod, "resolve_chat_template", lambda *a, **kw: resolved
-        )
         mock_logger = MagicMock()
         monkeypatch.setattr(serving_mod, "logger", mock_logger)
         renderer = MagicMock(spec=HfRenderer)
         renderer.tokenizer = MagicMock()
-        online_renderer = SimpleNamespace(
-            renderer=renderer,
-            chat_template=None,
-            model_config=None,
-        )
+        renderer.resolve_chat_template.return_value = resolved
+        online_renderer = SimpleNamespace(renderer=renderer, use_harmony=False)
         assert (
             AnthropicServingMessages._should_merge_inline_system(online_renderer)
             is expected
@@ -1552,6 +1575,9 @@ class TestDetectMergeInlineSystem:
             ("deepseek-ai/DeepSeek-V4-Flash", True),
             # Puts a trailing system message after the generation prompt.
             ("deepseek-ai/DeepSeek-V3.2-Exp", True),
+            # Harmony renders them in place as developer turns, although the
+            # Jinja template drops them.
+            ("openai/gpt-oss-20b", False),
         ],
     )
     def test_probes_non_jinja_renderer(self, model, expected):
@@ -1565,8 +1591,6 @@ class TestDetectMergeInlineSystem:
             model_config=model_config,
             renderer=renderer_from_config(VllmConfig(model_config=model_config)),
             request_logger=None,
-            chat_template=None,
-            chat_template_content_format="auto",
         )
         assert (
             AnthropicServingMessages._should_merge_inline_system(online_renderer)
@@ -1575,13 +1599,20 @@ class TestDetectMergeInlineSystem:
 
     def test_non_jinja_probe_uses_server_chat_template(self):
         """Renderers that honor --chat-template (e.g. Cohere) probe with it."""
-        renderer = MagicMock()
-        renderer.render_messages.side_effect = ValueError
-        online_renderer = SimpleNamespace(
-            renderer=renderer,
+        config = ChatTemplateConfig(
             chat_template="custom",
             chat_template_content_format="string",
             default_chat_template_kwargs={"thinking": False},
+        )
+        renderer = MagicMock(chat_template_config=config)
+        renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
+            renderer
+        )
+        renderer.render_messages.side_effect = ValueError
+        online_renderer = SimpleNamespace(
+            renderer=renderer,
+            chat_template_config=config,
+            use_harmony=False,
         )
         AnthropicServingMessages._should_merge_inline_system(online_renderer)
         params = renderer.render_messages.call_args.args[1]
@@ -1598,13 +1629,19 @@ class TestDetectMergeInlineSystem:
 
         mock_logger = MagicMock()
         monkeypatch.setattr(serving_mod, "logger", mock_logger)
-        renderer = MagicMock()
+        renderer = MagicMock(chat_template_config=None)
+        renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
+            renderer
+        )
         renderer.render_messages.side_effect = ValueError
         online_renderer = SimpleNamespace(
             renderer=renderer,
-            chat_template=None,
-            chat_template_content_format="auto",
-            default_chat_template_kwargs={},
+            chat_template_config=ChatTemplateConfig(
+                chat_template=None,
+                chat_template_content_format="auto",
+                default_chat_template_kwargs={},
+            ),
+            use_harmony=False,
         )
         assert AnthropicServingMessages._should_merge_inline_system(online_renderer)
         assert "--chat-template" not in mock_logger.warning_once.call_args.args[0]
