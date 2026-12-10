@@ -256,16 +256,20 @@ class InklingConvState(nn.Module, AttentionLayerBase):
             raise ValueError(
                 "Inkling sparse handoff requires four-token convolution blocks"
             )
+        # One launch writes the current tokens' conv inputs and reads the
+        # earlier ones (see `ops/sconv.py`): no hits on blocks other requests
+        # fill in the same step.
         if self.sparse_history and (handoff or _supports_sparse_history(vllm_config)):
             manager = NixlShortConvStateManager if handoff else ShortConvStateManager
             return manager.layer_config(
                 spec,
                 sliding_window=self.sliding_window,
+                same_step_hits=False,
                 nixl_handoff=handoff,
                 num_speculative_tokens=vllm_config.num_speculative_tokens,
                 max_in_flight_steps=vllm_config.max_concurrent_batches,
                 num_lookahead_tokens=vllm_config.num_lookahead_tokens,
             )
         return SlidingWindowManager.layer_config(
-            spec, sliding_window=self.sliding_window
+            spec, sliding_window=self.sliding_window, same_step_hits=False
         )
