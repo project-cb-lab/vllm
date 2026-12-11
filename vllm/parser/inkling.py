@@ -42,7 +42,7 @@ from vllm.entrypoints.generate.base.protocol import ExtractedToolCallInformation
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.parser.abstract_parser import structured_outputs_to_format
 from vllm.parser.engine.events import EventType
-from vllm.parser.engine.parser_engine import ParserEngine
+from vllm.parser.engine.parser_engine import ParserEngine, ToolCallSlot
 from vllm.parser.engine.parser_engine_config import (
     ArgValueExtender,
     ParserEngineConfig,
@@ -130,29 +130,12 @@ def _inkling_arg_value_extender(raw_args: str) -> ArgValueExtender | None:
     re-running the converter. Returns None before the value starts, so the
     converter decides whether a string value may stream.
     """
-    span = extract_json_member_object(raw_args, "args")
-    if span is None:
-        return None
-    depth = 0
-    in_string = escape = in_value = False
-    for ch in span:
-        if in_string:
-            if escape:
-                escape = False
-            elif ch == "\\":
-                escape = True
-            elif ch == '"':
-                in_string = False
-        elif ch == '"':
-            in_string = True
-        elif ch in "{[":
-            depth += 1
-        elif ch in "}]":
-            depth -= 1
-        elif depth == 1 and ch in ":,":
-            in_value = ch == ":"
-    if depth < 1 or not in_value or span[-1] in ": \t\r\n":
-        return None
+    scan = _InklingArgScan()
+    scan.feed(raw_args)
+    return scan.extender()
+
+
+def _open_value_extender(depth: int, in_string: bool, escape: bool) -> ArgValueExtender:
     is_string = in_string and depth == 1
 
     def extend(delta: str) -> str | None:
@@ -180,6 +163,103 @@ def _inkling_arg_value_extender(raw_args: str) -> ArgValueExtender | None:
         return delta
 
     return extend
+
+
+class _InklingArgScan:
+    """Scan a tool call's `{"name":...,"args":{...}}` text as it grows, for
+    what `extract_json_member_object`, the value extender and
+    `ParserEngine._safe_arg_prefix` would derive by rescanning all of it."""
+
+    def __init__(self) -> None:
+        self.parts_seen = self.pos = self.depth = self.obj_depth = 0
+        self.value_start = self.end = self.last_colon = -1
+        self.in_string = self.escape = self.after_colon = False
+        self.error = self.in_value = False
+        self.str_parts: list[str] | None = None  # open depth-1 string
+        self.last_string: str | None = None
+        self.last_key: str | None = None
+        self.pending_key: str | None = None
+        self.last_char = ""
+        self.last_span: str | None = None
+
+    def feed(self, text: str) -> None:
+        for ch in text:
+            i = self.pos
+            self.pos += 1
+            if self.error or self.end >= 0:
+                continue
+            in_args = self.value_start >= 0
+            if not in_args and self.after_colon:
+                if ch in " \t\r\n":
+                    continue
+                if ch != "{":
+                    self.error = True
+                    continue
+                self.value_start, self.depth, in_args = i, 0, True
+            if self.escape:
+                self.escape = False
+            elif self.in_string:
+                if ch == "\\":
+                    self.escape = True
+                elif ch == '"':
+                    self.in_string = False
+                    if self.str_parts is not None:
+                        closed = "".join(self.str_parts)
+                        self.str_parts = None
+                        if in_args:
+                            self.pending_key = closed
+                        else:
+                            self.last_string = closed
+                    continue
+            elif ch == '"':
+                self.in_string = True
+                self.str_parts = [] if self.depth == 1 else None
+                continue
+            elif ch in "{[":
+                self.depth += 1
+                self.obj_depth += ch == "{" and in_args
+            elif ch in "}]":
+                self.depth -= 1
+                if ch == "}" and in_args:
+                    self.obj_depth -= 1
+                    if self.obj_depth == 0:
+                        self.end = i + 1
+            elif self.depth == 1 and ch in ":,":
+                if not in_args:
+                    self.after_colon = ch == ":" and self.last_string == "args"
+                else:
+                    self.in_value = ch == ":"
+                    if self.in_value:
+                        self.last_colon = i - self.value_start
+                        self.last_key, self.pending_key = self.pending_key, None
+            if self.str_parts is not None:
+                self.str_parts.append(ch)
+            if in_args:
+                self.last_char = ch
+
+    def span(self, raw: str) -> str | None:
+        """`extract_json_member_object(raw, "args")` for the text fed so far."""
+        if self.error:
+            raise ValueError("member 'args' must be a JSON object")
+        if self.value_start < 0:
+            return None
+        stop = self.end if self.end >= 0 else self.pos
+        span = self.last_span
+        if span is None or len(span) != stop - self.value_start:
+            span = self.last_span = raw[self.value_start : stop]
+        return span
+
+    def extender(self) -> ArgValueExtender | None:
+        if self.error:
+            raise ValueError("member 'args' must be a JSON object")
+        if (
+            self.value_start < 0
+            or self.depth < 1
+            or not self.in_value
+            or self.last_char in ": \t\r\n"
+        ):
+            return None
+        return _open_value_extender(self.depth, self.in_string, self.escape)
 
 
 @functools.cache
@@ -458,6 +538,41 @@ class InklingParser(ParserEngine):
             if latest_block is None and token_id in block_ids:
                 latest_block = token_id
         return latest_block == text_id
+
+    def _arg_scan(self, slot: ToolCallSlot) -> _InklingArgScan | None:
+        if (
+            self._arg_converter is not _inkling_arg_converter
+            or self._arg_value_extender is not _inkling_arg_value_extender
+        ):
+            return None
+        scan = slot.arg_scan
+        if not isinstance(scan, _InklingArgScan):
+            scan = slot.arg_scan = _InklingArgScan()
+        text, scan.parts_seen = slot.args_since(scan.parts_seen)
+        scan.feed(text)
+        return scan
+
+    def _streaming_args_json(self, slot: ToolCallSlot) -> tuple[str, bool]:
+        scan = self._arg_scan(slot)
+        if scan is None:
+            return super()._streaming_args_json(slot)
+        if not scan.error and scan.value_start < 0:
+            return "", False
+        return scan.span(slot.args) or "", scan.end >= 0
+
+    def _safe_streaming_prefix(
+        self, slot: ToolCallSlot, current_json: str
+    ) -> tuple[str, bool]:
+        scan = slot.arg_scan
+        if isinstance(scan, _InklingArgScan) and current_json is scan.last_span:
+            return self._safe_arg_prefix_tail(
+                current_json, scan.last_colon, scan.last_key, slot.string_keys
+            )
+        return super()._safe_streaming_prefix(slot, current_json)
+
+    def _new_value_extender(self, slot: ToolCallSlot) -> ArgValueExtender | None:
+        scan = self._arg_scan(slot)
+        return super()._new_value_extender(slot) if scan is None else scan.extender()
 
     def count_reasoning_tokens(self, token_ids: Sequence[int]) -> int:
         vocab = self.vocab
