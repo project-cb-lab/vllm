@@ -38,6 +38,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers impo
     OnHandoffStoreHandler,
     StoreTriggerHandler,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.candidates import (  # noqa: E501
+    hit_end_stride_in_chunks,
+)
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -329,6 +332,10 @@ class OffloadingConnectorScheduler:
         self._full_attention_groups: tuple[int, ...] = tuple(full_attention_groups)
         self._sliding_window_groups: tuple[int, ...] = tuple(sliding_window_groups)
         self._lookup_groups = self._full_attention_groups + self._sliding_window_groups
+        self._hit_end_strides: tuple[int, ...] = tuple(
+            hit_end_stride_in_chunks(self.config, group_config)
+            for group_config in self.config.kv_group_configs
+        )
         self._mamba_align_size: int | None = resolve_mamba_align_size(
             spec, kv_cache_config
         )
@@ -518,16 +525,34 @@ class OffloadingConnectorScheduler:
         sliding_window_size: int,
         req_context: ReqContext,
         initial_window_size: int | None = None,
+        *,
+        start_chunk_idx: int = 0,
+        hit_end_stride: int = 1,
     ) -> int | None:
         """Return the end index (in `keys`) of the last run of
         `sliding_window_size` consecutive hits, scanning from the end.
         The first run may need a larger window for a partial rightmost chunk.
+        Below the first run, only runs ending at a multiple of `hit_end_stride`
+        chunks are looked up; `start_chunk_idx` is the chunk index of `keys[0]`.
         Returns 0 on miss, None if the backend deferred a lookup."""
         defer_lookup = False
         pending_in_window = False
         consecutive_hits = 0
         required_window = initial_window_size or sliding_window_size
-        for idx in range(len(keys) - 1, -1, -1):
+        first_run_start = len(keys) - required_window
+        idx = len(keys)
+        while idx > 0:
+            idx -= 1
+            if idx < first_run_start:
+                chunk_end = start_chunk_idx + idx + 1
+                if -chunk_end % hit_end_stride >= sliding_window_size:
+                    # No stored run covers this chunk: go to the next run end.
+                    consecutive_hits = 0
+                    pending_in_window = False
+                    required_window = sliding_window_size
+                    idx -= chunk_end % hit_end_stride
+                    if idx < 0:
+                        break
             match self.manager.lookup(keys[idx], req_context):
                 case LookupResult.HIT:
                     consecutive_hits += 1
@@ -710,6 +735,8 @@ class OffloadingConnectorScheduler:
                         required_window,
                         req_status.req_context,
                         initial_window + int(is_eagle_unverified),
+                        start_chunk_idx=start_chunk_idx,
+                        hit_end_stride=self._hit_end_strides[config_group_idx],
                     )
                 if num_hit_chunks == 0:
                     return 0, full_attention_hit_boundary
