@@ -70,9 +70,10 @@ Native offload core
 4. **Ownership.** `RequestOffloadState` is the adapter scheduler's per-request
    record. `ReqContext` is the manager-facing per-request context: token counts,
    transfer params, hints, the session id, the tier filter, type-keyed scratch
-   space, and key positions. `RequestOffloadingContext` is the manager's
-   `on_new_request` return: the offload policy it applies to that request, not
-   stored state. Managers and tiers key their own per-request state by `req_id`.
+   space, and key positions. `RequestOffloadingContext` carries the store and
+   lookup policies for the request. If any tier requires a full scan, the
+   adapter ignores local retention limits for lookup. Managers and tiers key
+   their own per-request state by `req_id`.
    Each layer uses the other's public accessors, never its private fields. Hit
    and admission policy live in the manager; per-tier policy is enforced by the
    tiering manager.
