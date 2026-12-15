@@ -54,9 +54,10 @@ else()
   # (vllm-project/DeepGEMM#70), the device-only `fast_exp_ftz` fix for
   # the nvcc AOT host pass (vllm-project/DeepGEMM#82), and TRT-LLM MXFP4
   # ReLU² weights for the SM100 FP8/FP4 Mega MoE extension
-  # (vllm-project/DeepGEMM#84).
+  # (vllm-project/DeepGEMM#84), and SM90 BF16 x NVFP4 Mega MoE
+  # (vllm-project/DeepGEMM#69).
   # Targets the PyTorch 2.11 stable ABI (requires PyTorch 2.14+ headers at build time) and CPython 3.10 limited API.
-  set(_DEEPGEMM_UPSTREAM_TAG "11deefd99297c2a9ec4a85d209c50efcc0425cee")
+  set(_DEEPGEMM_UPSTREAM_TAG "6ac329befe1ba5916911a7491f9ead8bf1e99041")
 
   set(_deepgemm_fc_root "${FETCHCONTENT_BASE_DIR}")
   if(NOT _deepgemm_fc_root)
