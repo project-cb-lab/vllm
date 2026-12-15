@@ -17,7 +17,7 @@ is padded up to the uniform attention page by `unify_kv_cache_spec_page_size`.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import ClassVar, Literal
 
 import torch
 from torch import nn
@@ -33,6 +33,7 @@ from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
+    NixlShortConvStateManager,
     ShortConvStateManager,
     SlidingWindowManager,
 )
@@ -141,6 +142,29 @@ def _supports_sparse_history(vllm_config: VllmConfig) -> bool:
     )
 
 
+def inkling_nixl_handoff(config: VllmConfig) -> Literal["consumer", "producer"] | None:
+    kv = config.kv_transfer_config
+    if kv is None or not kv.kv_connector_extra_config.get("inkling_sparse_handoff"):
+        return None
+    if (
+        config.cache_config.prefix_cache_retention_interval != 0
+        or config.parallel_config.use_ubatching
+        or config.parallel_config.tensor_parallel_size != 8
+        or config.parallel_config.decode_context_parallel_size != 1
+    ):
+        raise ValueError("Unsupported Inkling sparse handoff configuration")
+    if kv.kv_connector == "NixlConnector" and kv.kv_role == "kv_consumer":
+        return "consumer"
+    children = kv.kv_connector_extra_config.get("connectors", [])
+    if kv.kv_connector == "MultiConnector" and [
+        (c["kv_connector"], c["kv_role"]) for c in children
+    ] == [("NixlConnector", "kv_producer"), ("OffloadingConnector", "kv_both")]:
+        cpu = children[1].get("kv_connector_extra_config", {})
+        if cpu.get("block_size") is None and int(cpu.get("blocks_per_chunk") or 1) == 1:
+            return "producer"
+    raise ValueError("Unsupported Inkling sparse connector")
+
+
 class InklingConvState(nn.Module, AttentionLayerBase):
     """Per-decoder-layer owner emitting one sliding-window conv-state spec."""
 
@@ -227,10 +251,17 @@ class InklingConvState(nn.Module, AttentionLayerBase):
             head_size_v=0,  # all 4 streams packed into head_size
             dtype=self._dtype,
         )
-        if self.sparse_history and _supports_sparse_history(vllm_config):
-            return ShortConvStateManager.layer_config(
+        handoff = inkling_nixl_handoff(vllm_config) if self.sparse_history else None
+        if handoff and self.block_size != 4:
+            raise ValueError(
+                "Inkling sparse handoff requires four-token convolution blocks"
+            )
+        if self.sparse_history and (handoff or _supports_sparse_history(vllm_config)):
+            manager = NixlShortConvStateManager if handoff else ShortConvStateManager
+            return manager.layer_config(
                 spec,
                 sliding_window=self.sliding_window,
+                nixl_handoff=handoff,
                 num_speculative_tokens=vllm_config.num_speculative_tokens,
                 max_in_flight_steps=vllm_config.max_concurrent_batches,
                 num_lookahead_tokens=vllm_config.num_lookahead_tokens,

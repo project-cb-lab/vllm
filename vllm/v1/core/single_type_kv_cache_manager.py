@@ -5,7 +5,7 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, Final
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal
 
 from vllm.distributed.kv_events import MEDIUM_CPU
 from vllm.utils.gc_utils import untracked_list
@@ -1072,6 +1072,10 @@ class RSWAManager(FullAttentionManager):
         self._remove_blocks_in_range(request_id, first_gap_block, last_gap_block)
 
 
+# Inkling-2 TP8 replays the prompt from the preceding attention block.
+INKLING_REPLAY_TOKENS = 256
+
+
 class SlidingWindowManager(SingleTypeKVCacheManager):
     @dataclass(frozen=True, slots=True)
     class Params(SingleTypeKVCacheManager.Params):
@@ -1082,6 +1086,8 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         spec decoding, which can re-prefill the last
         num_spec_prefill_tokens - 1 tokens from the end of the sequence and so
         must delay freeing/caching of blocks."""
+        nixl_handoff: Literal["producer", "consumer"] | None = None
+        """Keep the replay window through a sparse Inkling NIXL handoff."""
         bounded_replay: bool = False
         """DeepSeek-V4.1: replay the window instead of prefix caching it."""
         rebuilt_by_replay: bool = False
@@ -1128,6 +1134,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
             params.sliding_window
             - 1
             + params.extra_retained_tokens
+            + (INKLING_REPLAY_TOKENS if params.nixl_handoff else 0)
             + max_in_flight_tokens,
             max_model_len,
         )
@@ -1157,6 +1164,25 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         params = self.manager_config.params
         assert isinstance(params, SlidingWindowManager.Params)
         self.num_retained_tokens = self.sliding_window_reach(self.manager_config)
+        self.nixl_handoff = params.nixl_handoff
+        if self.nixl_handoff and self.scheduler_block_size != INKLING_REPLAY_TOKENS:
+            raise ValueError("Inkling sparse handoff requires 256-token alignment")
+
+    def remove_skipped_blocks(
+        self,
+        request_id: str,
+        processed_computed_tokens: int,
+        num_prompt_tokens: int | None = None,
+    ) -> None:
+        # The producer restores CPU hits at their exact boundary. Align only
+        # when freeing the history that decode may still need to replay.
+        if self.nixl_handoff == "producer":
+            processed_computed_tokens = round_down(
+                max(0, processed_computed_tokens - 1), INKLING_REPLAY_TOKENS
+            )
+        super().remove_skipped_blocks(
+            request_id, processed_computed_tokens, num_prompt_tokens
+        )
 
     @classmethod
     def find_longest_cache_hit(
@@ -1349,6 +1375,10 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
             The number of tokens that will be skipped for attention computation.
 
         """
+        if self.nixl_handoff == "consumer":
+            num_computed_tokens = round_down(
+                max(0, num_computed_tokens - 1), INKLING_REPLAY_TOKENS
+            )
         return max(0, num_computed_tokens - self.num_retained_tokens)
 
 
@@ -1742,6 +1772,93 @@ class ShortConvStateManager(DFlashSlidingWindowManager):
         if self._record_new_block_ids:
             self.new_block_ids.extend(b.block_id for b in entries if not b.is_null)
         return entries
+
+
+class NixlShortConvStateManager(ShortConvStateManager):
+    """Inkling2 TP8 pull transfers require a dense tail back to the replay point."""
+
+    @classmethod
+    def max_admission_blocks(
+        cls,
+        config: ManagerConfig,
+        block_size: int,
+        max_in_flight_tokens: int,
+        max_model_len: int,
+    ) -> int:
+        cap = super().max_admission_blocks(
+            config, block_size, max_in_flight_tokens, max_model_len
+        )
+        params = config.params
+        assert isinstance(params, ShortConvStateManager.Params)
+        assert cap is not None
+        return cap + (params.max_in_flight_steps + 1) * cdiv(
+            INKLING_REPLAY_TOKENS, block_size
+        )
+
+    def _num_unbacked_leading_blocks(self, num_tokens_main_model: int) -> int:
+        # Each chunk must cover the preceding boundary even when the final
+        # chunk is shorter than one attention block.
+        return super()._num_unbacked_leading_blocks(
+            max(0, num_tokens_main_model - INKLING_REPLAY_TOKENS)
+        )
+
+    def remove_skipped_blocks(
+        self,
+        request_id: str,
+        processed_computed_tokens: int,
+        num_prompt_tokens: int | None = None,
+    ) -> None:
+        if (
+            self.nixl_handoff != "consumer"
+            or num_prompt_tokens is None
+            or processed_computed_tokens <= num_prompt_tokens
+        ):
+            return super().remove_skipped_blocks(
+                request_id, processed_computed_tokens, num_prompt_tokens
+            )
+        # Once decode has committed output, the prompt handoff is complete.
+        # Keep the convolution window and all in-flight speculative rows.
+        start = max(0, processed_computed_tokens - self.num_retained_tokens)
+        self._remove_blocks_in_range(request_id, 0, start // self.block_size)
+
+    @staticmethod
+    def handoff_blocks(tokens: int) -> tuple[int, ...]:
+        """Convolution blocks needed to replay logits or the aligned prefix."""
+        if not tokens:
+            return ()
+        replay = round_down(tokens - 1, INKLING_REPLAY_TOKENS) // 4 - 1
+        first = max(0, tokens - 4) // 4
+        live = tuple(range(first, cdiv(tokens, 4)))
+        return (replay, *live) if 0 <= replay < first else live
+
+    def allocate_external_computed_blocks(
+        self,
+        request_id: str,
+        num_local_computed_tokens: int,
+        num_external_computed_tokens: int,
+        record_for_zeroing: bool = True,
+        num_tokens_main_model: int = 0,
+    ) -> None:
+        if self.nixl_handoff == "producer":
+            return super().allocate_external_computed_blocks(
+                request_id,
+                num_local_computed_tokens,
+                num_external_computed_tokens,
+                record_for_zeroing,
+                num_tokens_main_model,
+            )
+        if num_external_computed_tokens <= 0:
+            return
+        end = num_local_computed_tokens + num_external_computed_tokens
+        blocks = self.req_to_blocks[request_id]
+        start = len(blocks)
+        needed = [i for i in self.handoff_blocks(end) if i >= start]
+        allocated = self.block_pool.get_new_blocks(len(needed))
+        blocks.extend([self._null_block] * (cdiv(end, 4) - start))
+        for i, block in zip(needed, allocated, strict=True):
+            blocks[i] = block
+        if self._record_new_block_ids and record_for_zeroing:
+            self.new_block_ids.extend(block.block_id for block in allocated)
 
 
 class CircularBufferManager(SingleTypeKVCacheManager):

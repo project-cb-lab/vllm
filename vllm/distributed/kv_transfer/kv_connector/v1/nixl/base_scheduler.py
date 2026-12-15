@@ -37,6 +37,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import make_zmq_path
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
+    INKLING_REPLAY_TOKENS,
     FullAttentionManager,
     MambaManager,
     SlidingWindowManager,
@@ -150,7 +151,10 @@ class NixlBaseConnectorScheduler:
         # Gather Sliding Window sizes for each kv cache group (if any) in number of
         # blocks per KV cache group. This is used to clip the local attention window.
         sw_sizes_tokens: list[tuple[int, int]] = [
-            (p.sliding_window, g.block_size)
+            (
+                p.sliding_window + (INKLING_REPLAY_TOKENS if p.nixl_handoff else 0),
+                g.block_size,
+            )
             if isinstance(p := g.manager_config.params, SlidingWindowManager.Params)
             else (0, self.block_size)
             for g in kv_cache_config.transfer_groups

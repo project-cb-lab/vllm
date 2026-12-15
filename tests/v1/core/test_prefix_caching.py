@@ -7618,6 +7618,64 @@ def test_mamba_deprioritize_preserves_shared_fork_fallback():
     assert pool.get_cached_block(root_a.block_hashes[1], [1]) is not None
 
 
+@pytest.mark.parametrize("tokens", [256, 257, 260, 261, 546, 8192, 8193])
+def test_short_conv_nixl_handoff(tokens):
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_scheduler import (
+        _handoff_tail,
+    )
+    from vllm.v1.core.single_type_kv_cache_manager import NixlShortConvStateManager
+
+    def manager(role):
+        spec = dict(num_kv_heads=1, head_size=1, dtype=torch.float32)
+        groups = [
+            new_kv_cache_group(["full"], AttentionSpec(block_size=256, **spec)),
+            new_kv_cache_group(
+                ["conv"],
+                NixlShortConvStateManager.layer_config(
+                    AttentionSpec(block_size=4, **spec),
+                    sliding_window=4,
+                    nixl_handoff=role,
+                    max_in_flight_steps=2,
+                ),
+            ),
+        ]
+        return make_kv_cache_manager(
+            KVCacheConfig(num_blocks=512, kv_cache_tensors=[], kv_cache_groups=groups),
+            max_model_len=16384,
+            hash_block_size=4,
+            enable_caching=True,
+            retention_interval=0,
+        )
+
+    p, d = manager("producer"), manager("consumer")
+    request = make_request("test", list(range(tokens)), 4, sha256)
+    p.new_step_starts()
+    d.new_step_starts()
+    assert p.allocate_slots(request, tokens) is not None
+    p.remove_skipped_blocks("test", tokens, tokens)
+    ids = p.get_block_ids_for_computed_tokens("test", tokens)[1]
+    replay = (tokens - 1) // 256 * 64 - 1
+    expected = set(range(max(0, tokens - 4) // 4, (tokens + 3) // 4))
+    if replay >= 0:
+        expected.add(replay)
+    assert _handoff_tail(ids[-66:], tokens) == [ids[i] for i in sorted(expected)]
+
+    assert (
+        d.allocate_slots(
+            request, 0, num_external_computed_tokens=tokens, delay_cache_blocks=True
+        )
+        is not None
+    )
+    blocks = d.get_blocks("test").blocks[1]
+    assert {i for i, b in enumerate(blocks) if not b.is_null} == expected
+    request.num_computed_tokens = tokens
+    assert d.allocate_slots(request, 24) is not None
+    d.remove_skipped_blocks("test", tokens + 16, tokens)
+    blocks = d.get_blocks("test").blocks[1]
+    assert all(b.is_null for b in blocks[: (tokens + 16 - 3) // 4])
+    assert all(not b.is_null for b in blocks[(tokens + 16 - 3) // 4 :])
+
+
 def _short_conv_kv_cache_manager(
     conv_manager_cls=ShortConvStateManager, num_blocks: int = 200
 ) -> KVCacheManager:
