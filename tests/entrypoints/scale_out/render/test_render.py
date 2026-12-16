@@ -151,6 +151,7 @@ async def test_scale_out_reuses_token_counting_effort_probe():
     renderer = MagicMock()
     renderer.model_config.is_encoder_decoder = False
     renderer.model_config.get_diff_sampling_param.return_value = {}
+    renderer.model_config.get_override_max_tokens.return_value = None
     renderer.chat_template = None
 
     async def render_chat(request, raw_request=None, **kwargs):
@@ -1119,7 +1120,8 @@ def deepseek_v41_server():
 async def test_messages_render_tool_search_result_for_deepseek_v41(
     deepseek_v41_server,
 ):
-    """A tool search result renders as one result naming the tools it found."""
+    """A tool search result renders as one result naming the tools it found,
+    followed by a system turn listing them, as in deepseek-recipe."""
     request = {
         "model": DEEPSEEK_V41_MODEL_NAME,
         "max_tokens": 16,
@@ -1182,7 +1184,8 @@ async def test_messages_render_tool_search_result_for_deepseek_v41(
     assert detokenize.status_code == 200
     assert (
         "<｜User｜><tool_result>get_weather</tool_result>\n\n"
-        "<tool_result>notes</tool_result><｜Assistant｜>"
+        "<tool_result>notes</tool_result><｜System｜>\n\n### Updated Tool Schemas\n\n"
+        '{"name": "get_weather", "parameters": {"type": "object"}}<｜Assistant｜>'
     ) in detokenize.json()["prompt"]
 
 

@@ -17,6 +17,7 @@ from vllm.entrypoints.generate.base.protocol import (
     FunctionCall,
     PerRequestMetrics,
     RequestResponseMetadata,
+    parser_chat_template_kwargs,
 )
 from vllm.entrypoints.generate.base.serving import (
     GenerateBaseServing,
@@ -181,12 +182,7 @@ class OpenAIServingChat(GenerateBaseServing):
         self.enable_force_include_usage = enable_force_include_usage
         self.enable_per_request_metrics = enable_per_request_metrics
         self.default_sampling_params = self.model_config.get_diff_sampling_param()
-        mc = self.model_config
-        self.override_max_tokens = (
-            self.default_sampling_params.get("max_tokens")
-            if mc.generation_config not in ("auto", "vllm")
-            else getattr(mc, "override_generation_config", {}).get("max_new_tokens")
-        )
+        self.override_max_tokens = self.model_config.get_override_max_tokens()
         # NOTE(woosuk): While OpenAI's chat completion API supports browsing
         # for some models, currently vLLM doesn't support it. Please use the
         # Responses API instead.
@@ -220,7 +216,9 @@ class OpenAIServingChat(GenerateBaseServing):
         return self.parser_cls(
             tokenizer,
             request.tools,
-            chat_template_kwargs=chat_template_kwargs,
+            chat_template_kwargs=parser_chat_template_kwargs(
+                request.response_format, chat_template_kwargs
+            ),
             model_config=self.model_config,
         )
 
@@ -253,8 +251,9 @@ class OpenAIServingChat(GenerateBaseServing):
         reasoning_parser_kwargs = None
         if parser is not None and parser.reasoning_parser is not None:
             reasoning_parser_kwargs = {
-                "chat_template_kwargs": self._engine_chat_template_kwargs(
-                    chat_template_kwargs
+                "chat_template_kwargs": parser_chat_template_kwargs(
+                    request.response_format,
+                    self._engine_chat_template_kwargs(chat_template_kwargs),
                 ),
             }
         return {

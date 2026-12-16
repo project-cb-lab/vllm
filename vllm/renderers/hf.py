@@ -108,6 +108,19 @@ _TOKENIZE_OVERRIDE_WARNING: Final[str] = (
 )
 
 
+def _hf_chat_template_kwargs(params: ChatParams) -> dict[str, Any]:
+    # Templates that state the requested format read it. The validated request
+    # field owns the key, so a client kwarg of the same name never reaches the
+    # template.
+    kwargs = params.get_apply_chat_template_kwargs()
+    kwargs.pop("response_format", None)
+    if params.response_format is not None:
+        kwargs["response_format"] = params.response_format.model_dump(
+            mode="json", by_alias=True, exclude_none=True
+        )
+    return kwargs
+
+
 def _filter_prompt_embeds_by_template(
     conversation: list[ConversationMessage],
     prompt_embeds_tensors: list[torch.Tensor],
@@ -619,6 +632,20 @@ def _detect_developer_role_support(chat_template: str) -> bool:
     return '"developer"' in chat_template or "'developer'" in chat_template
 
 
+@lru_cache(maxsize=32)
+def _detect_tool_reference_support(chat_template: str) -> bool:
+    return "tool_reference" in chat_template
+
+
+def _has_tool_reference(conversation: list[ConversationMessage]) -> bool:
+    return any(
+        isinstance(part, dict) and part.get("type") == "tool_reference"
+        for msg in conversation
+        if isinstance(content := msg.get("content"), list)
+        for part in content
+    )
+
+
 def _convert_developer_to_system(
     conversation: list[ConversationMessage],
 ) -> list[ConversationMessage]:
@@ -914,6 +941,22 @@ def safe_apply_chat_template(
             "Chat template does not support the 'developer' message role. "
             "Converting developer messages to 'system' role.",
         )
+    # Templates such as GLM-5.3's render tool_reference parts from `tools`.
+    # Others drop them (an empty tool search result) or fail on them, so
+    # reject the request; Claude Code then retries without tool search.
+    if not _detect_tool_reference_support(chat_template) and _has_tool_reference(
+        conversation
+    ):
+        logger.warning_once(
+            "Rejected a request with tool_reference content (tool search "
+            "results): the chat template does not render it. Pass a chat "
+            "template that does with --chat-template to support tool search."
+        )
+        raise VLLMValidationError(
+            "This model's chat template does not support tool search results "
+            "(tool_reference content). Disable tool search in the client; for "
+            "Claude Code, set ENABLE_TOOL_SEARCH=false."
+        )
     resolved_kwargs = resolve_chat_template_kwargs(
         tokenizer=tokenizer,
         chat_template=chat_template,
@@ -1151,7 +1194,7 @@ class HfRenderer(BaseRenderer[HfTokenizer]):
             if not mm_data:
                 mm_data = None
 
-        chat_template_kwargs = params.get_apply_chat_template_kwargs()
+        chat_template_kwargs = _hf_chat_template_kwargs(params)
         if prompt_embeds_tensors:
             visibility_check_kwargs = chat_template_kwargs.copy()
             visibility_check_kwargs["tokenize"] = False
@@ -1271,7 +1314,7 @@ class HfRenderer(BaseRenderer[HfTokenizer]):
             if not mm_data:
                 mm_data = None
 
-        chat_template_kwargs = params.get_apply_chat_template_kwargs()
+        chat_template_kwargs = _hf_chat_template_kwargs(params)
         if prompt_embeds_tensors:
             visibility_check_kwargs = chat_template_kwargs.copy()
             visibility_check_kwargs["tokenize"] = False

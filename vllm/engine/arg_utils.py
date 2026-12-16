@@ -804,6 +804,7 @@ class EngineArgs:
     override_generation_config: dict[str, Any] = get_field(
         ModelConfig, "override_generation_config"
     )
+    default_max_tokens: int | None = ModelConfig.default_max_tokens
     model_impl: str = ModelConfig.model_impl
     attention_backend: AttentionBackendEnum | None = AttentionConfig.backend
 
@@ -832,6 +833,7 @@ class EngineArgs:
     additional_config: dict[str, Any] = get_field(VllmConfig, "additional_config")
 
     use_tqdm_on_load: bool = LoadConfig.use_tqdm_on_load
+    release_weight_page_cache: bool = LoadConfig.release_weight_page_cache
     pt_load_map_location: str | dict[str, str] = LoadConfig.pt_load_map_location
     shuffle_safetensors_files: bool = LoadConfig.shuffle_safetensors_files
 
@@ -1043,6 +1045,9 @@ class EngineArgs:
             "--override-generation-config", **model_kwargs["override_generation_config"]
         )
         model_group.add_argument(
+            "--default-max-tokens", **model_kwargs["default_max_tokens"]
+        )
+        model_group.add_argument(
             "--enable-sleep-mode", **model_kwargs["enable_sleep_mode"]
         )
         model_group.add_argument(
@@ -1103,6 +1108,10 @@ class EngineArgs:
         )
         load_group.add_argument("--ignore-patterns", **load_kwargs["ignore_patterns"])
         load_group.add_argument("--use-tqdm-on-load", **load_kwargs["use_tqdm_on_load"])
+        load_group.add_argument(
+            "--release-weight-page-cache",
+            **load_kwargs["release_weight_page_cache"],
+        )
         load_group.add_argument(
             "--pt-load-map-location", **load_kwargs["pt_load_map_location"]
         )
@@ -2070,6 +2079,7 @@ class EngineArgs:
             pooler_config=self.pooler_config,
             generation_config=self.generation_config,
             override_generation_config=self.override_generation_config,
+            default_max_tokens=self.default_max_tokens,
             enable_sleep_mode=self.enable_sleep_mode,
             sleep_mode_backend=self.sleep_mode_backend,
             sleep_mode_offload_cudagraph=self.sleep_mode_offload_cudagraph,
@@ -2119,6 +2129,7 @@ class EngineArgs:
             model_loader_extra_config=self.model_loader_extra_config,
             ignore_patterns=self.ignore_patterns,
             use_tqdm_on_load=self.use_tqdm_on_load,
+            release_weight_page_cache=self.release_weight_page_cache,
             pt_load_map_location=self.pt_load_map_location,
             shuffle_safetensors_files=self.shuffle_safetensors_files,
         )
