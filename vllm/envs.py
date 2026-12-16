@@ -209,6 +209,7 @@ if TYPE_CHECKING:
     VLLM_HUMMING_ONLINE_QUANT_CONFIG: dict[str, Any] | None = None
     VLLM_HUMMING_INPUT_QUANT_CONFIG: dict[str, Any] | None = None
     VLLM_HUMMING_USE_F16_ACCUM: bool = False
+    VLLM_HUMMING_MOE_USE_STREAM_K: bool = True
     VLLM_HUMMING_MOE_GEMM_TYPE: Literal["indexed", "grouped", "auto"] | None = None
     VLLM_B12X_MOE_FP4_FORCE_A16: bool = False
     VLLM_STRICT_QUANT_SCHEME: bool = False
@@ -1721,6 +1722,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Whether to use fp16 accumulator mma
     "VLLM_HUMMING_USE_F16_ACCUM": lambda: maybe_convert_bool(
         os.environ.get("VLLM_HUMMING_USE_F16_ACCUM", "0")
+    ),
+    # Whether Humming MoE GEMMs may use stream-K. With stream-K, a tile split
+    # into more than 3 K slices is reduced with bf16 atomicAdd in arrival order,
+    # so outputs differ from run to run. 0 turns stream-K off in every MoE tuning
+    # config, which makes the MoE output deterministic.
+    "VLLM_HUMMING_MOE_USE_STREAM_K": lambda: maybe_convert_bool(
+        os.environ.get("VLLM_HUMMING_MOE_USE_STREAM_K", "1")
     ),
     # Whether to use indexed gemm for humming moe
     # if 1, force use indexed gemm

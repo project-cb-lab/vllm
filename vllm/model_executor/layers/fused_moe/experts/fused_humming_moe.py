@@ -263,6 +263,9 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             use_batch_invariant=envs.VLLM_BATCH_INVARIANT,
             gemm_type=self.humming_gemm_type(),
         )
+        if not envs.VLLM_HUMMING_MOE_USE_STREAM_K:
+            self.w13_tuning_config = _hm.without_stream_k(self.w13_tuning_config)
+            self.w2_tuning_config = _hm.without_stream_k(self.w2_tuning_config)
         self.compute_config_str = json.dumps(self.compute_config)
         self.w13_tuning_config_str = json.dumps(self.w13_tuning_config)
         self.w2_tuning_config_str = json.dumps(self.w2_tuning_config)
