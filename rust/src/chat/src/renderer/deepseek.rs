@@ -101,7 +101,7 @@ pub(super) fn render_request(
 /// Render one chat request and record media in placeholder order. With a
 /// tokenizer, the prompt is token IDs in which only the template's special
 /// tokens, the image placeholders of image parts, and the grounding tokens of
-/// replayed assistant text are special, as in deepseek-recipe.
+/// replayed assistant text (in V4.1, tool-call arguments too) are special.
 pub(super) fn render_request_with_media_order(
     request: &ChatRequest,
     dialect: DsDialect,
@@ -797,6 +797,13 @@ fn encode_arguments_to_dsml(
                 Value::String(tool_call.arguments.clone()),
             )])
         });
+    // V4.1's reference encoding keeps the grounding tokens in argument keys
+    // and values, as in other replayed assistant text; V4 writes them as
+    // plain text, as deepseek-recipe does for both.
+    let write_text = |out: &mut PromptWriter<'_>, text: &str| match dialect {
+        DsDialect::V4 => out.ordinary(text),
+        DsDialect::V41 => out.assistant(text),
+    };
 
     let mut wrote_parameter = false;
     for (key, value) in &arguments {
@@ -806,7 +813,7 @@ fn encode_arguments_to_dsml(
 
         let is_string = matches!(value, Value::String(_));
         out.control(&format!("<{DSML_TOKEN}{parameter_tag} name=\""));
-        out.ordinary(key);
+        write_text(out, key);
         out.control(if is_string {
             "\" string=\"true\">"
         } else {
@@ -814,8 +821,8 @@ fn encode_arguments_to_dsml(
         });
 
         match value {
-            Value::String(value) => out.ordinary(value),
-            value => out.ordinary(&json_dumps(value)?),
+            Value::String(value) => write_text(out, value),
+            value => write_text(out, &json_dumps(value)?),
         }
 
         out.control(&format!("</{DSML_TOKEN}{parameter_tag}>"));
