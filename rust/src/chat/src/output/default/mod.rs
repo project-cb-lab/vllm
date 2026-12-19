@@ -63,10 +63,13 @@ impl DefaultChatOutputProcessor {
         parsers: &ResolvedParsers,
         tool_strict_level: Option<ToolStrictLevel>,
     ) -> ChatResult<Self> {
-        let parser = parsers.create(request)?;
+        let mut parser = parsers.create(request)?;
 
         if parser.preserve_special_tokens() {
             request.decode_options.skip_special_tokens = Some(false);
+        }
+        if request.sampling_params.structured_outputs.is_some() {
+            parser.set_constrained_answer();
         }
         let tool_strict_level =
             tool_strict_level.unwrap_or_else(|| parser.default_tool_strict_level());

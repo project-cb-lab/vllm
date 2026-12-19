@@ -207,6 +207,7 @@ impl Default for MuseMode {
 
 /// Unified parser for Muse recipient routing and ATEM tool calls.
 pub struct MuseUnifiedParser {
+    constrained_answer: bool,
     buffer: DecodedText,
     mode: MuseMode,
     /// Names of the tools registered on the request.
@@ -226,6 +227,7 @@ impl MuseUnifiedParser {
 
         Ok(Self {
             buffer: DecodedText::default(),
+            constrained_answer: false,
             mode: MuseMode::default(),
             tool_names: tools.iter().map(|tool| tool.name.clone()).collect(),
             parameters: tools
@@ -249,6 +251,7 @@ impl MuseUnifiedParser {
             MuseEvent::SegmentHeader { recipient } => {
                 self.mode = match recipient.as_deref() {
                     None | Some("self") => MuseMode::Reasoning,
+                    Some("commentary") if self.constrained_answer => MuseMode::Reasoning,
                     Some("commentary" | "user") => MuseMode::Text,
                     Some(DEVELOPER_RECIPIENT) => MuseMode::Skip,
                     Some(_) => MuseMode::Tool {
@@ -342,6 +345,10 @@ impl MuseUnifiedParser {
 }
 
 impl UnifiedParser for MuseUnifiedParser {
+    fn set_constrained_answer(&mut self) {
+        self.constrained_answer = true;
+    }
+
     fn initialize(&mut self, _prompt_token_ids: &[u32]) -> Result<()> {
         // The generation prompt always ends with `<|start|>assistant`, so the
         // completion starts with the bare ` to=RECIPIENT<|message|>` header
@@ -910,6 +917,25 @@ mod tests {
     #[test]
     fn muse_preserves_special_tokens() {
         assert!(test_parser().preserve_special_tokens());
+    }
+
+    #[test]
+    fn muse_schema_excludes_commentary() {
+        let text = format!(
+            " to=self{MESSAGE}plan{EOM}{commentary}\
+             {START}assistant to=user{MESSAGE}{{\"result\": 4}}{EOT}",
+            commentary = segment("commentary", "working"),
+        );
+
+        let mut parser = test_parser();
+        parser.set_constrained_answer();
+        let output = parser.parse_complete(&text).unwrap();
+        assert_eq!(output.reasoning_text(), "planworking");
+        assert_eq!(output.normal_text(), r#"{"result": 4}"#);
+
+        // Without a constrained answer the update stays visible.
+        let output = test_parser().parse_complete(&text).unwrap();
+        assert_eq!(output.normal_text(), r#"working{"result": 4}"#);
     }
 
     #[test]

@@ -15,8 +15,9 @@
 use itertools::Itertools as _;
 use tracing::warn;
 use vllm_chat::{
-    AssistantContentBlock, AssistantToolCall, ChatContent, ChatContentPart, ChatMessage,
-    ChatOptions, ChatRequest, ChatToolChoice, GenerationPromptMode, ResolvedToolContext,
+    AllowedToolsMode, AssistantContentBlock, AssistantToolCall, ChatContent, ChatContentPart,
+    ChatMessage, ChatOptions, ChatRequest, ChatToolChoice, GenerationPromptMode,
+    ResolvedToolContext,
 };
 use vllm_text::output::TextDecodeOptions;
 use vllm_text::{EffectiveSampling, SamplingParams};
@@ -355,8 +356,13 @@ fn normalize_tool_choice(
         ResponseToolChoice::Value(ToolChoiceValue::None) => ChatToolChoice::None,
         ResponseToolChoice::Value(ToolChoiceValue::Auto) => ChatToolChoice::Auto,
         ResponseToolChoice::Value(ToolChoiceValue::Required) => ChatToolChoice::Required,
-        // Hosted tools never run, so the model gets no tool to call.
-        ResponseToolChoice::Hosted(_) => ChatToolChoice::None,
+        // Hosted tools never run, so the model may call no tool. An empty
+        // allowed list turns parsing off and, unlike `none`, keeps the
+        // function tools in the prompt, as Python does.
+        ResponseToolChoice::Hosted(_) => ChatToolChoice::AllowedTools {
+            mode: AllowedToolsMode::Auto,
+            names: Vec::new(),
+        },
         ResponseToolChoice::Object(
             ResponseToolChoiceObject::Function(FunctionChoice { name })
             | ResponseToolChoiceObject::Custom(FunctionChoice { name }),
@@ -1034,10 +1040,10 @@ mod tests {
         );
     }
 
-    /// A hosted tool choice leaves the model no tool to call and is echoed as
-    /// sent.
+    /// A hosted tool choice allows no call, keeps the function tools in the
+    /// prompt, and is echoed as sent.
     #[test]
-    fn hosted_tool_choice_resolves_like_none() {
+    fn hosted_tool_choice_allows_no_call_and_keeps_tools() {
         let served = LoraModelResolution {
             model_names: ServedModelNames::new(vec!["test-model".to_string()]),
             lora_request: None,
@@ -1061,15 +1067,58 @@ mod tests {
             let prepared = prepare_responses_request(request, &served, Default::default())
                 .expect("prepare request");
 
+            let tool_context = &prepared.chat_request.tool_context;
             assert_eq!(
-                prepared.chat_request.tool_context.tool_choice,
-                ChatToolChoice::None
+                tool_context.tool_choice,
+                ChatToolChoice::AllowedTools {
+                    mode: AllowedToolsMode::Auto,
+                    names: Vec::new(),
+                }
             );
+            assert!(!tool_context.parsing_enabled());
+            // Not `none`, so `--exclude-tools-when-tool-choice-none` keeps them.
+            let names = tool_context.initial_tools.iter().map(|tool| tool.name.as_str());
+            assert_eq!(names.collect::<Vec<_>>(), ["get_weather"]);
             assert_eq!(
                 serde_json::to_value(&prepared.meta.tool_choice).unwrap(),
                 choice
             );
         }
+    }
+
+    /// `required` cannot be met when every allowed reference is hosted.
+    #[test]
+    fn required_allowed_tools_with_only_hosted_references_is_rejected() {
+        let request: ResponsesRequest = serde_json::from_value(json!({
+            "input": "hi",
+            "tools": [
+                {"type": "web_search"},
+                {"type": "function", "name": "get_weather"}
+            ],
+            "tool_choice": {
+                "type": "allowed_tools",
+                "mode": "required",
+                "tools": [{"type": "web_search"}]
+            }
+        }))
+        .expect("deserialize request");
+        let served = LoraModelResolution {
+            model_names: ServedModelNames::new(vec!["test-model".to_string()]),
+            lora_request: None,
+        };
+
+        let Err(error) = prepare_responses_request(request, &served, Default::default()) else {
+            panic!("required with no allowed function tool");
+        };
+        expect![[r#"
+            InvalidRequest {
+                message: "tool_choice requires at least one available tool",
+                param: Some(
+                    "tool_choice",
+                ),
+            }
+        "#]]
+        .assert_debug_eq(&error);
     }
 
     #[test]

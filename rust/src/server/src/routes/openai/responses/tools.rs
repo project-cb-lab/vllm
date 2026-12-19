@@ -103,7 +103,7 @@ fn merge_declared_tool(tools: &mut Vec<ResponsesTool>, declared: ResponsesTool) 
             }
         }
         // Hosted tools have no name to merge on.
-        built_in => tools.push(built_in),
+        hosted => tools.push(hosted),
     }
 }
 
@@ -188,7 +188,21 @@ impl ResponsesToolNames {
                         });
                     }
                 }
-                _ => {}
+                // Hosted tools never run here, so the model is not shown them.
+                ResponsesTool::ApplyPatch(_)
+                | ResponsesTool::CodeInterpreter(_)
+                | ResponsesTool::Computer(_)
+                | ResponsesTool::ComputerUsePreview(_)
+                | ResponsesTool::FileSearch(_)
+                | ResponsesTool::ImageGeneration(_)
+                | ResponsesTool::LocalShell(_)
+                | ResponsesTool::Mcp(_)
+                | ResponsesTool::ProgrammaticToolCalling(_)
+                | ResponsesTool::Shell(_)
+                | ResponsesTool::WebSearch(_)
+                | ResponsesTool::WebSearch20250826(_)
+                | ResponsesTool::WebSearchPreview(_)
+                | ResponsesTool::WebSearchPreview20250311(_) => {}
             }
         }
         Ok((chat_tools, Self { namespaced, custom }))
@@ -755,7 +769,7 @@ mod tests {
                         .map(|NamespacedTool::Function(f)| function(f))
                         .join(", ")
                 ),
-                built_in => format!("{built_in:?}"),
+                hosted => format!("{hosted:?}"),
             })
             .collect()
     }
