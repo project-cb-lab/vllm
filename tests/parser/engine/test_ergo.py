@@ -178,7 +178,9 @@ STRICT_TOOLS = [
 CALL = '{"name":"f","arguments":{"x":1}}'
 
 
-def _constrained(tokenizer: ErgoTokenizer, tools=STRICT_TOOLS, **kwargs):
+def _constrained(
+    tokenizer: ErgoTokenizer, tools=STRICT_TOOLS, tool_strict_level=None, **kwargs
+):
     """The server-adjusted request and the grammar the engine compiles for it."""
     request = _request(tools=tools, **kwargs)
     parser_cls = ParserManager.get_parser(
@@ -186,6 +188,7 @@ def _constrained(tokenizer: ErgoTokenizer, tools=STRICT_TOOLS, **kwargs):
         reasoning_parser_name="ergo",
         enable_auto_tools=True,
         tokenizer=tokenizer,
+        tool_strict_level=tool_strict_level,
     )
     assert parser_cls is not None
     parser = parser_cls(tokenizer, request.tools, chat_template_kwargs={})
@@ -266,6 +269,28 @@ def test_auto_holds_calls_to_declared_tools(tokenizer, tools):
     assert not _accepts(grammar, _output_ids(tokenizer, 3, '{"name":"h"'))
     free_args = _output_ids(tokenizer, 3, '{"name":"f","arguments":{"x":"a"}}', 4)
     assert _accepts(grammar, free_args) == (tools is TOOLS)
+
+
+@pytest.mark.parametrize("level", ["function", "key", "parameter"])
+def test_strict_level_refuses_a_misplaced_quote_in_a_key(tokenizer, level):
+    """Free arguments let `"x\\":` open a string that hides `<ctrl4>`."""
+    parameters = {
+        "type": "object",
+        "properties": {
+            "x": {"type": "integer"},
+            # XGrammar cannot build this pattern; the request must not fail.
+            "y": {"type": "string", "pattern": r"^\p{L}+$"},
+        },
+    }
+    tools = [{"type": "function", "function": {"name": "f", "parameters": parameters}}]
+    _, grammar = _constrained(
+        tokenizer, tools=tools, tool_choice="auto", tool_strict_level=level
+    )
+    assert grammar is not None
+    call = _output_ids(tokenizer, 3, '{"name":"f","arguments":{"y":"a","x":1}}', 4)
+    assert _accepts(grammar, call + _output_ids(tokenizer, 100))
+    slip = _output_ids(tokenizer, 3, '{"name":"f","arguments":{"x\\":1}}')
+    assert _accepts(grammar, slip) == (level == "function")
 
 
 def test_strict_tool_without_parameters_still_takes_an_object(tokenizer):

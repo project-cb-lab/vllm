@@ -39,6 +39,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionNamedToolChoiceParam,
     ChatCompletionToolsParam,
 )
+from vllm.tool_parsers.tool_schema import enforceable_schema
 from vllm.tool_parsers.tool_strict_level import ToolStrictLevel
 from vllm.tool_parsers.utils import (
     custom_tool_parameters,
@@ -173,6 +174,37 @@ def _with_tool_strict(
     return tool
 
 
+def _with_floor(
+    tool: ChatCompletionToolsParam | ResponsesTool,
+    strict_level: ToolStrictLevel,
+) -> ChatCompletionToolsParam | ResponsesTool:
+    """Return a copy of `tool` with the server's strict level applied to it."""
+    if _tool_is_strict(tool) or strict_level < ToolStrictLevel.KEY:
+        return _with_tool_strict(tool, _tool_is_strict(tool))
+    if isinstance(tool, FunctionTool):
+        name, parameters = tool.name, tool.parameters
+    elif isinstance(tool, ChatCompletionToolsParam):
+        name, parameters = tool.function.name, tool.function.parameters
+    else:
+        return tool
+    if not parameters:
+        return _with_tool_strict(tool, True)
+    schema = enforceable_schema(
+        name, parameters, keys_only=strict_level < ToolStrictLevel.PARAMETER
+    )
+    if schema is None:
+        return _with_tool_strict(tool, False)
+    if schema is not parameters:
+        update = {"parameters": schema}
+        if isinstance(tool, FunctionTool):
+            tool = tool.model_copy(update=update)
+        else:
+            tool = tool.model_copy(
+                update={"function": tool.function.model_copy(update=update)}
+            )
+    return _with_tool_strict(tool, True)
+
+
 def resolve_tool_strictness(
     tools: Sequence[ChatCompletionToolsParam | ResponsesTool],
     tool_choice: ToolChoice,
@@ -182,7 +214,10 @@ def resolve_tool_strictness(
 
     A tool without an explicit `strict` is treated as non-strict: its call
     envelope is still constrained, but its arguments stay free unless the
-    server level is PARAMETER. `None` means no structural tag.
+    server level is KEY or PARAMETER. `None` means no structural tag.
+
+    A schema the client did not ask to enforce is relaxed to its keys at KEY, or
+    when XGrammar cannot build it.
     """
     if (
         tool_choice == "auto"
@@ -190,12 +225,7 @@ def resolve_tool_strictness(
         and not _any_tool_strict(tools)
     ):
         return None
-    return [
-        _with_tool_strict(
-            tool, strict_level >= ToolStrictLevel.PARAMETER or _tool_is_strict(tool)
-        )
-        for tool in tools
-    ]
+    return [_with_floor(tool, strict_level) for tool in tools]
 
 
 def get_model_structural_tag(

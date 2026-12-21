@@ -65,6 +65,7 @@ from vllm.tool_parsers.structural_tag_registry import (
     get_function_parameters,
     get_model_structural_tag,
 )
+from vllm.tool_parsers.tool_schema import enforceable_schema, relax_schema_to_keys
 from vllm.tool_parsers.tool_strict_level import ToolStrictLevel
 
 
@@ -1543,9 +1544,13 @@ def test_tool_strict_level_parameter_overrides_client_strict_false():
 def test_tool_strict_level_from_name():
     assert ToolStrictLevel.from_name("AUTO") is ToolStrictLevel.AUTO
     assert ToolStrictLevel.from_name("Parameter") is ToolStrictLevel.PARAMETER
-    with pytest.raises(ValueError, match="expected one of auto, function, parameter"):
+    with pytest.raises(
+        ValueError, match="expected one of auto, function, key, parameter"
+    ):
         ToolStrictLevel.from_name("strict")
-    with pytest.raises(ValueError, match="expected one of auto, function, parameter"):
+    with pytest.raises(
+        ValueError, match="expected one of auto, function, key, parameter"
+    ):
         ToolStrictLevel.from_name("off")
 
 
@@ -2403,3 +2408,208 @@ def test_responses_parallel_tool_calls_false_limits_grammar_to_one_call():
     assert grammar is not None
     assert _is_grammar_accept_string(grammar, call)
     assert not _is_grammar_accept_string(grammar, call * 2)
+
+
+_STR = {"type": "string"}
+
+
+def _object(properties: dict[str, Any], **keywords: Any) -> dict[str, Any]:
+    return {"type": "object", "properties": properties, **keywords}
+
+
+def _floor_tag(
+    parameters: dict[str, Any],
+    strict_level: ToolStrictLevel,
+    strict: bool | None = None,
+) -> StructuralTag:
+    function = {"name": "f", "parameters": parameters, "strict": strict}
+    tag = get_model_structural_tag(
+        model="hermes",
+        tools=[
+            ChatCompletionToolsParam.model_validate(
+                {"type": "function", "function": function}
+            )
+        ],
+        tool_choice="required",
+        reasoning=False,
+        strict_level=strict_level,
+    )
+    assert tag is not None
+    return tag
+
+
+def _floor_accepts(
+    parameters: dict[str, Any], arguments: str, strict_level: ToolStrictLevel
+) -> bool:
+    call = f'<tool_call>{{"name": "f", "arguments": {arguments}}}</tool_call>'
+    grammar = Grammar.from_structural_tag(_floor_tag(parameters, strict_level))
+    return _is_grammar_accept_string(grammar, call)
+
+
+@pytest.mark.parametrize(
+    ("level", "accepted"),
+    [
+        (ToolStrictLevel.FUNCTION, True),
+        (ToolStrictLevel.KEY, False),
+        (ToolStrictLevel.PARAMETER, False),
+    ],
+)
+def test_key_level_refuses_a_misplaced_quote_in_a_key(level, accepted):
+    """With free arguments, `"timeout\\":30}}` opens a string that never ends."""
+    schema = _object({"command": _STR, "timeout": {"type": "integer"}})
+    arguments = r'{"command": "ls", "timeout\":30}}": 1}'
+    assert _floor_accepts(schema, arguments, level) == accepted
+    assert _floor_accepts(schema, '{"command": "ls", "timeout": 30}', level)
+
+
+@pytest.mark.parametrize(
+    ("value_schema", "value"),
+    [
+        # XGrammar matches a pattern against the whole value.
+        ({"type": "string", "pattern": r"\S"}, '"two words"'),
+        ({"type": "string", "pattern": "^https://"}, '"https://vllm.ai"'),
+        # The client can report a value that is out of range; the model cannot.
+        ({"type": "string", "maxLength": 3}, '"longer"'),
+        ({"type": "integer", "maximum": 5}, "60"),
+        ({"type": "array", "items": _STR, "maxItems": 1}, '["a", "b"]'),
+        # XGrammar cannot build these.
+        ({"type": "string", "pattern": r"^\p{L}+$"}, '"é"'),
+        ({"type": "array", "items": [_STR, _STR]}, '["a", "b"]'),
+        # Free-form maps.
+        (_object({}), '{"any": 1}'),
+        ({"type": "object", "required": []}, '{"any": 1}'),
+        ({"type": "object", "patternProperties": {"^x-": _STR}}, '{"x-a": "b"}'),
+        ({"additionalProperties": True}, '"text"'),
+        # One spelling only.
+        ({"enum": [{"k": [1, 2]}]}, '{"k": [1, 2]}'),
+        ({"$ref": "https://example.com/schema.json"}, '{"any": 1}'),
+    ],
+)
+def test_key_level_leaves_values_free(value_schema, value):
+    schema = _object({"a": value_schema, "b": _STR}, required=["a"])
+    assert _floor_accepts(schema, f'{{"a": {value}}}', ToolStrictLevel.KEY)
+    assert not _floor_accepts(schema, '{"b": "x"}', ToolStrictLevel.KEY)
+    assert not _floor_accepts(
+        schema, f'{{"a": {value}, "undeclared": 1}}', ToolStrictLevel.KEY
+    )
+
+
+def test_key_level_keeps_types_enums_and_property_names():
+    # Properties may be named like the keywords that are dropped.
+    schema = _object(
+        {
+            "pattern": _STR,
+            "title": {"type": "integer"},
+            "mode": {"type": "string", "enum": ["r", "w"]},
+        }
+    )
+    for arguments, accepted in (
+        ('{"pattern": "x", "title": 1, "mode": "r"}', True),
+        ('{"title": "x"}', False),
+        ('{"mode": "a"}', False),
+    ):
+        assert _floor_accepts(schema, arguments, ToolStrictLevel.KEY) == accepted
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        _object({"a": _STR}, required=["a"], allOf=[_object({"b": _STR})]),
+        {"allOf": [_object({"a": _STR}, required=["a"]), _object({"b": _STR})]},
+        _object({"a": _STR, "b": _STR}, anyOf=[{"required": ["a"]}]),
+        _object({"a": _STR}, oneOf=[_object({"b": _STR}), _object({})]),
+        _object(
+            {"a": _STR},
+            allOf=[{"$ref": "#/$defs/B"}],
+            **{"$defs": {"B": {"$ref": "#/$defs/C"}, "C": _object({"b": _STR})}},
+        ),
+        _object({"a": _STR, "b": {"$ref": "#/properties/a"}}),
+        {
+            **_object({"a": _STR}),
+            "$ref": "#/$defs/B",
+            "$defs": {"B": _object({"b": _STR})},
+        },
+    ],
+)
+def test_key_level_folds_combined_objects(schema):
+    """Every part's keys can be written, and no others."""
+    assert _floor_accepts(schema, '{"a": "x", "b": "y"}', ToolStrictLevel.KEY)
+    assert not _floor_accepts(schema, r'{"a\": 1}}": 1}', ToolStrictLevel.KEY)
+    assert not _floor_accepts(schema, '{"a": "x", "c": "y"}', ToolStrictLevel.KEY)
+
+
+def test_key_level_handles_recursive_schemas():
+    node = _object(
+        {"v": _STR, "next": {"$ref": "#/$defs/Node"}},
+        allOf=[{"$ref": "#/$defs/Node"}],
+    )
+    schema = _object({"head": {"$ref": "#/$defs/Node"}}, **{"$defs": {"Node": node}})
+    arguments = '{"head": {"v": "x", "next": {"v": "y"}}}'
+    assert _floor_accepts(schema, arguments, ToolStrictLevel.KEY)
+
+
+def test_key_level_bounds_inlined_references():
+    """Definitions that inline each other would multiply without a limit."""
+    names = [f"D{i}" for i in range(12)]
+    refs = [{"$ref": f"#/$defs/{name}"} for name in names]
+    schema = _object(
+        {"a": _STR},
+        allOf=refs,
+        **{"$defs": {name: _object({name: _STR}, allOf=refs) for name in names}},
+    )
+    with pytest.raises(ValueError, match="too large"):
+        relax_schema_to_keys(schema)
+    assert _floor_accepts(schema, '{"anything": 1}', ToolStrictLevel.KEY)
+
+
+def test_key_level_leaves_deeply_nested_schemas_free():
+    schema = _object({"a": _STR})
+    for _ in range(2000):
+        schema = {"type": "object", "properties": {"n": schema}}
+    assert enforceable_schema("f", schema, keys_only=True) is None
+
+
+@pytest.mark.parametrize("level", [ToolStrictLevel.KEY, ToolStrictLevel.PARAMETER])
+def test_floor_never_fails_a_request_over_a_schema(level):
+    """One tool XGrammar cannot build must not affect the request or its other tools."""
+    bad = _object({"a": {"type": "string", "pattern": r"^\p{L}+$"}})
+    good = _object({"b": {"type": "integer"}})
+    tools = [
+        ChatCompletionToolsParam.model_validate(
+            {"type": "function", "function": {"name": name, "parameters": schema}}
+        )
+        for name, schema in (("bad", bad), ("good", good))
+    ]
+    before = [tool.model_dump() for tool in tools]
+    tag = get_model_structural_tag(
+        model="hermes",
+        tools=tools,
+        tool_choice="required",
+        reasoning=False,
+        strict_level=level,
+    )
+    assert tag is not None
+    grammar = Grammar.from_structural_tag(tag)
+    for name, arguments, accepted in (
+        ("bad", '{"a": "é"}', True),
+        ("bad", '{"c": "é"}', False),
+        ("good", '{"b": 1}', True),
+        ("good", '{"b": "x"}', False),
+    ):
+        call = f'<tool_call>{{"name": "{name}", "arguments": {arguments}}}</tool_call>'
+        assert _is_grammar_accept_string(grammar, call) == accepted
+    assert [tool.model_dump() for tool in tools] == before
+
+
+def test_floor_leaves_client_strict_schemas_alone():
+    schema = _object({"a": {"type": "string", "maxLength": 3}})
+    strict = _floor_tag(schema, ToolStrictLevel.AUTO, strict=True)
+    for level in (ToolStrictLevel.KEY, ToolStrictLevel.PARAMETER):
+        assert _dumped(_floor_tag(schema, level, strict=True)) == _dumped(strict)
+    assert _dumped(_floor_tag(schema, ToolStrictLevel.PARAMETER)) == _dumped(strict)
+    assert _dumped(_floor_tag(schema, ToolStrictLevel.KEY)) != _dumped(strict)
+
+
+def test_tool_strict_levels_are_ordered():
+    assert ToolStrictLevel.from_name("key") is ToolStrictLevel.KEY
+    assert ToolStrictLevel.FUNCTION < ToolStrictLevel.KEY < ToolStrictLevel.PARAMETER

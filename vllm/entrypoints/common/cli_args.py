@@ -147,7 +147,8 @@ class BaseFrontendArgs:
     of the per-tool `strict` field. `auto` follows the request's tool choice
     and per-tool strictness; `function` constrains the
     tool-call envelope (markup and function name) for every request with
-    tools; `parameter` additionally pins argument schemas, as if every tool
+    tools; `key` additionally pins the keys, types and enums of the arguments;
+    `parameter` pins whole argument schemas, as if every tool
     were `strict: true`. When unset, the tool parser's default level applies,
     which is `auto` for most parsers."""
     tool_server: str | None = None

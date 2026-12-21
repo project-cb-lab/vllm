@@ -119,16 +119,16 @@ Structural-tag parsers resolve call obligation, grammar activation, and argument
 | --- | --- | --- |
 | Named function | Call the selected function | Always |
 | `"required"` | Produce at least one tool call | Always |
-| `"auto"` | Tool calls are optional | When at least one tool sets `strict: true`, or `--tool-strict-level` is `function` or `parameter` |
+| `"auto"` | Tool calls are optional | When at least one tool sets `strict: true`, or `--tool-strict-level` is `function`, `key`, or `parameter` |
 | `"none"` | Tool calling is disabled | Disabled |
 
-When a structural tag applies, each tool's declared parameter schema is enforced only when that tool sets `strict: true` or the server uses `--tool-strict-level parameter`. Tools with omitted or false `strict` receive broad argument-syntax constraints at levels `auto` and `function`, including for required and named calls.
+When a structural tag applies, each tool's declared parameter schema is enforced only when that tool sets `strict: true` or the server uses `--tool-strict-level parameter`; `--tool-strict-level key` enforces a relaxed form of it. Tools with omitted or false `strict` receive broad argument-syntax constraints at levels `auto` and `function`, including for required and named calls.
 
 For parsers using schema-derived JSON constraints, required and named calls continue to enforce the declared parameter schemas.
 
 ### Strict Mode
 
-Structural-tag constraints have two layers. The tool-call *envelope* (markup and function name) is constrained whenever a structural tag applies: always for `tool_choice="required"` and named function calling, and for `tool_choice="auto"` once at least one tool sets `strict: true` or the server raises the floor. The *argument schema* of an individual tool is pinned only when that tool sets `strict: true` (or under `--tool-strict-level parameter`); a tool that omits `strict` keeps its arguments unconstrained, even when another tool in the same request is strict. The `strict` field is supported across all three API surfaces: Chat Completion, Responses, and Anthropic Messages.
+Structural-tag constraints have two layers. The tool-call *envelope* (markup and function name) is constrained whenever a structural tag applies: always for `tool_choice="required"` and named function calling, and for `tool_choice="auto"` once at least one tool sets `strict: true` or the server raises the floor. The *argument schema* of an individual tool is pinned only when that tool sets `strict: true` (or, relaxed or in full, under `--tool-strict-level key` or `parameter`); otherwise, a tool that omits `strict` keeps its arguments unconstrained, even when another tool in the same request is strict. The `strict` field is supported across all three API surfaces: Chat Completion, Responses, and Anthropic Messages.
 
 For best compatibility with strict schema enforcement, define tool parameter schemas in the OpenAI strict-schema style:
 
@@ -150,6 +150,7 @@ Most OpenAI-compatible clients and agent frameworks never set `strict` on their 
 | --- | --- |
 | `auto` | Follow the request's tool choice and per-tool strictness. Required/named choices activate structural tags; `tool_choice="auto"` activates them when at least one tool sets `strict: true`. |
 | `function` | Constrain the tool-call envelope (markup and the function name) for every request with tools, leaving argument contents free unless the client marked the tool `strict: true`. |
+| `key` | Additionally pin the argument keys of every tool: declared and required names, types, and scalar `enum` / `const` values. Rules about a value itself (`pattern`, `format`, lengths, ranges, item counts) are left to the client. |
 | `parameter` | Additionally pin argument schemas for every tool, as if every tool had `strict: true`. |
 
 ```bash
@@ -157,6 +158,10 @@ vllm serve ... --tool-strict-level function
 ```
 
 When the option is unset, the tool parser's default level applies: `function` for `ergo` and `glm47`, `auto` for the other parsers. Passing `--tool-strict-level auto` overrides a parser default.
+
+With free arguments, a model that misplaces the closing quote of a key can get stuck: the rest of the call is a valid string, so the grammar never lets the call end. `key` and `parameter` both prevent that. Prefer `key` when clients bring their own tools, because `parameter` applies XGrammar's reading of each schema to clients that did not ask for it: a `pattern` must match the whole value, a value that reaches `maxLength` is cut short, and some patterns take seconds to build.
+
+At `key` and `parameter`, an object that does not set `additionalProperties` takes declared keys only. When XGrammar cannot build a tool's schema, that tool falls back to its keys, then to free arguments, with a warning in the server log. A schema the client marked `strict: true` has no such fallback, and the request fails. The Rust frontend does not support `key` yet.
 
 The floor never relaxes a constraint the request would already receive: tools the client marked `strict: true` keep their schemas at every level. With `tool_choice="auto"`, the grammar does not force a tool call; a plain text response stays valid. `VLLM_ENFORCE_STRICT_TOOL_CALLING=false` disables structural tags entirely and takes precedence over this option.
 
@@ -206,7 +211,7 @@ required or named tool choice, or `parallel_tool_calls=false`. A custom server o
 checkpoint's output format.
 
 !!! note
-    With `tool_choice="auto"`, structural-tag constraints require both `VLLM_ENFORCE_STRICT_TOOL_CALLING=true` (the default) and at least one tool with `strict: true`, or a server-side floor set via `--tool-strict-level`. When these conditions are met and the selected parser supports structural tags, vLLM constrains the tool-call envelope and pins the argument schema of each tool that sets `strict: true` (or of every tool under `--tool-strict-level parameter`). Otherwise, vLLM extracts tool calls from raw text, so arguments may occasionally be malformed or violate the function's parameter schema.
+    With `tool_choice="auto"`, structural-tag constraints require both `VLLM_ENFORCE_STRICT_TOOL_CALLING=true` (the default) and at least one tool with `strict: true`, or a server-side floor set via `--tool-strict-level`. When these conditions are met and the selected parser supports structural tags, vLLM constrains the tool-call envelope and pins the argument schema of each tool that sets `strict: true` (or of every tool under `--tool-strict-level key` or `parameter`). Otherwise, vLLM extracts tool calls from raw text, so arguments may occasionally be malformed or violate the function's parameter schema.
 
 ### Beam Models (`beam`)
 
