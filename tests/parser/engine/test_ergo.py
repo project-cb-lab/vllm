@@ -285,8 +285,42 @@ def test_strict_tool_without_parameters_still_takes_an_object(tokenizer):
 def test_text_between_calls_rejects_other_control_ids(tokenizer):
     _, grammar = _constrained(tokenizer, tool_choice="auto")
     assert grammar is not None
-    for n in (0, 1, 2, 4):
+    for n in (0, 1, 4):
         assert not _accepts(grammar, _output_ids(tokenizer, "now", n))
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_reasoning_can_close_again_from_content(tokenizer, streaming):
+    """A turn that left reasoning early may still emit `<ctrl2>`, then answer
+    or call a tool; the marker is not shown."""
+    request, grammar = _constrained(tokenizer, tools=TOOLS, tool_choice="auto")
+    assert grammar is not None
+    call = _output_ids(tokenizer, 3, CALL, 4)
+    content_ids = _output_ids(tokenizer, "now", 2, "the quick")
+    assert _accepts(grammar, content_ids + _output_ids(tokenizer, 100))
+    assert _accepts(grammar, content_ids + call + _output_ids(tokenizer, 100))
+
+    ids = _output_ids(tokenizer, "the quick", 2) + content_ids + call
+    parser = ErgoParser(tokenizer, request.tools)
+    if streaming:
+        reasoning, content, calls = _stream(parser, tokenizer, ids, request)
+    else:
+        reasoning, content, tool_calls = parser.parse(
+            tokenizer.decode(ids),
+            request,
+            enable_auto_tools=True,
+            model_output_token_ids=ids,
+        )
+        calls = [{"name": c.name, "arguments": c.arguments} for c in tool_calls or []]
+    assert reasoning == "the quick"
+    assert content == "nowthe quick"
+    assert calls == [{"name": "f", "arguments": '{"x":1}'}]
+
+
+def test_forced_call_cannot_start_by_closing_reasoning(tokenizer):
+    _, grammar = _constrained(tokenizer, tool_choice="required")
+    assert grammar is not None
+    assert not _accepts(grammar, _output_ids(tokenizer, 2))
 
 
 @pytest.mark.parametrize("shape", ["member_before_arguments", "many_members"])
