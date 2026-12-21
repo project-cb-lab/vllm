@@ -255,6 +255,20 @@ def test_unsupported_grammar_is_a_client_error(backend, structured_outputs):
         )
 
 
+def test_unsupported_structural_tag_reports_the_reason():
+    """`auto` must not hide it behind Guidance, which cannot read the tag."""
+    tag = _structural_tag(r'{"type": "string", "pattern": "^\\p{L}$"}')
+    params = SamplingParams(
+        structured_outputs=StructuredOutputsParams(structural_tag=tag)
+    )
+    with pytest.raises(VLLMValidationError, match="Unicode character class"):
+        params._validate_structured_outputs(
+            _StubModelConfig(is_diffusion=False),
+            StructuredOutputsConfig(),
+            tokenizer=object(),
+        )
+
+
 @pytest.mark.parametrize(
     "backend, structured_outputs",
     [

@@ -265,6 +265,14 @@ def check_json_nesting(
         )
 
 
+def _is_legacy_structural_tag(structural_tag: str) -> bool:
+    """Whether a structural tag lists `structures` instead of a `format`."""
+    try:
+        return "structures" in json_mod.loads(structural_tag)
+    except (TypeError, ValueError):
+        return False
+
+
 def _is_non_tekken_mistral(tokenizer: TokenizerLike) -> bool:
     return is_mistral_tokenizer(tokenizer) and not tokenizer.is_tekken
 
@@ -1408,6 +1416,13 @@ class SamplingParams(
                 # The request either failed validation
                 # or includes some jsonschema feature(s) that
                 # are not supported in xgrammar.
+                structural_tag = self.structured_outputs.structural_tag
+                if structural_tag is not None and not _is_legacy_structural_tag(
+                    structural_tag
+                ):
+                    # Guidance reads the legacy format only, and would report
+                    # a missing key instead of what is wrong.
+                    raise
 
                 skip_guidance = _is_non_tekken_mistral(tokenizer)
 
