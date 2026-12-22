@@ -271,6 +271,12 @@ async def serve_http(
 
     app.state.request_shutdown = request_shutdown
 
+    def start_draining() -> None:
+        # The multi-API-server launcher sends SIGUSR1 before it stops the
+        # engines: their exit is part of the shutdown, not a failure.
+        server.shutdown_requested = True
+        app.state.draining = True
+
     engine_client = app.state.engine_client
     watchdog_task = (
         loop.create_task(watchdog_loop(server, engine_client))
@@ -329,6 +335,7 @@ async def serve_http(
     try:
         loop.add_signal_handler(signal.SIGINT, request_shutdown)
         loop.add_signal_handler(signal.SIGTERM, request_shutdown)
+        loop.add_signal_handler(signal.SIGUSR1, start_draining)
         shutdown_task = loop.create_task(handle_shutdown())
 
         await server_task
