@@ -1153,14 +1153,6 @@
         "lineCount": 1
       }
     ],
-    "tests/models/deepseek_v32/test_mega_moe_wiring.py": [
-      {
-        "rule": "missing-attribute",
-        "startColumn": 4,
-        "endColumn": 36,
-        "lineCount": 1
-      }
-    ],
     "tests/models/deepseek_v41/nvidia/test_mhc_dispatch.py": [
       {
         "rule": "missing-attribute",
@@ -12534,14 +12526,6 @@
         "rule": "invalid-argument-type",
         "startColumn": 32,
         "endColumn": 40,
-        "lineCount": 1
-      }
-    ],
-    "vllm/parser/muse.py": [
-      {
-        "rule": "missing-attribute",
-        "startColumn": 42,
-        "endColumn": 78,
         "lineCount": 1
       }
     ],
