@@ -37,7 +37,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
     NixlConnectorMetadata,
     NixlPushConnector,
 )
-from vllm.exceptions import VLLMValidationError
 from vllm.forward_context import ForwardContext
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
@@ -1127,30 +1126,3 @@ def test_handshake_listener_appends_perf_counter_frame():
     finally:
         stop_event.set()
         listener.join(timeout=5)
-
-
-@pytest.mark.parametrize("missing", ["remote_block_ids", "remote_engine_id", "all"])
-@pytest.mark.parametrize("abort_first", [False, True])
-def test_remote_prefill_without_metadata_fails_only_that_request(missing, abort_first):
-    """An aborted prefill returns no transfer metadata; decode must outlive it."""
-    scheduler = create_scheduler(create_vllm_config())
-    request = create_request(do_remote_prefill=True)
-    if missing == "all":
-        request.kv_transfer_params = {"do_remote_prefill": True}
-    else:
-        assert request.kv_transfer_params is not None
-        del request.kv_transfer_params[missing]
-    request.abort_immediately = abort_first
-
-    if abort_first:
-        # The marker that frees remote blocks for a request rejected earlier.
-        scheduler.add_request(request)
-        scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
-    else:
-        with pytest.raises(VLLMValidationError, match="Remote prefill requires"):
-            scheduler.add_request(request)
-    assert not scheduler.has_request(request.request_id)
-
-    local = create_request()
-    scheduler.add_request(local)
-    assert scheduler.schedule().num_scheduled_tokens[local.request_id] > 0

@@ -2096,10 +2096,7 @@ class EngineCoreProc(EngineCore):
             req, request_wave = request
             if self._reject_add(req):
                 return
-            try:
-                self.add_request(req, request_wave)
-            except VLLMValidationError as e:
-                self._handle_request_validation_error(req, e)
+            self.add_request(req, request_wave)
         elif request_type == EngineCoreRequestType.ABORT:
             self.abort_requests(request)
         elif request_type == EngineCoreRequestType.UTILITY:
@@ -2551,7 +2548,7 @@ class EngineCoreProc(EngineCore):
         self._send_error_outputs_to_client([request.request_id], request.client_index)
 
     def _handle_request_validation_error(
-        self, request: EngineCoreRequest | Request, error: VLLMValidationError
+        self, request: EngineCoreRequest, error: VLLMValidationError
     ) -> None:
         logger.info("Request %s failed validation: %s", request.request_id, error)
         self._send_finish_outputs_to_client(

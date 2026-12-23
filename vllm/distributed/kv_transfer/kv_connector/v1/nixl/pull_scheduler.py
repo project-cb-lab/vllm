@@ -12,7 +12,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
     kv_lease_extension,
 )
-from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 
 if TYPE_CHECKING:
@@ -22,14 +21,6 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 logger = init_logger(__name__)
-
-
-_REMOTE_PEER_FIELDS = (
-    "remote_engine_id",
-    "remote_request_id",
-    "remote_host",
-    "remote_port",
-)
 
 
 class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
@@ -42,22 +33,6 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         kv_cache_config: "KVCacheConfig",
     ):
         super().__init__(vllm_config, engine_id, kv_cache_config)
-
-    def on_new_request(self, request: "Request") -> None:
-        params = request.kv_transfer_params
-        if (
-            params is not None
-            and params.get("do_remote_prefill")
-            and not request.abort_immediately
-        ):
-            # E.g. an aborted prefill. Scheduling the request would end the engine.
-            required = (*_REMOTE_PEER_FIELDS, "remote_block_ids")
-            if missing := [field for field in required if not params.get(field)]:
-                raise VLLMValidationError(
-                    f"Remote prefill requires {', '.join(missing)}.",
-                    parameter="kv_transfer_params",
-                )
-        super().on_new_request(request)
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
@@ -255,13 +230,8 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             # To avoid stranding the prefill blocks in the prefill instance,
             # we must add empty block_ids to _reqs_need_recv so that our
             # worker side will notify and free blocks in the prefill instance.
-            params["do_remote_prefill"] = False
-            if any(params.get(field) is None for field in _REMOTE_PEER_FIELDS):
-                # The prefill returned no metadata: there is no peer to notify.
-                return False, None
-            if params.get("remote_block_ids") is None:
-                params["remote_block_ids"] = ()
             self._reqs_need_recv[request.request_id] = (request, [], (), False)
+            params["do_remote_prefill"] = False
             return False, None
 
         if is_d_node and not self.is_bidirectional_kv_xfer_enabled:
