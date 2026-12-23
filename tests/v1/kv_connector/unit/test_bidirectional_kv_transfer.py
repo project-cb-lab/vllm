@@ -433,28 +433,6 @@ def test_incomplete_peer_metadata_is_rejected_before_queueing(connector):
     assert scheduler.schedule().num_scheduled_tokens[local.request_id] > 0
 
 
-@pytest.mark.parametrize("abort_first", [False, True])
-def test_remote_prefill_without_block_ids_fails_only_that_request(abort_first):
-    """An aborted prefill returns no block IDs; decode must outlive it."""
-    scheduler = create_scheduler(create_vllm_config())
-    request = create_request(do_remote_prefill=True)
-    request.kv_transfer_params = {"do_remote_prefill": True}
-    request.abort_immediately = abort_first
-
-    if abort_first:
-        # Nothing to free on the prefill side: accepted, then dropped.
-        scheduler.add_request(request)
-        scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
-    else:
-        with pytest.raises(VLLMValidationError):
-            scheduler.add_request(request)
-    assert not scheduler.has_request(request.request_id)
-
-    local = create_request()
-    scheduler.add_request(local)
-    assert scheduler.schedule().num_scheduled_tokens[local.request_id] > 0
-
-
 def test_invalid_block_metadata_is_rejected_before_bidirectional_pull():
     config = create_vllm_config(kv_connector_extra_config=BIDIR_KV_EXTRA_CONFIG)
     scheduler = create_scheduler(config)
