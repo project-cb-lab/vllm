@@ -132,6 +132,12 @@ logger = init_logger(__name__)
 
 HANDSHAKE_TIMEOUT_MINS = 5
 
+ENGINE_SHUTTING_DOWN_ERROR = RequestError(
+    code="engine_shutting_down",
+    message="Server is shutting down. Please retry on another instance.",
+    retryable=True,
+)
+
 _R = TypeVar("_R")  # Return type for collective_rpc
 
 
@@ -1420,6 +1426,8 @@ class EngineCoreProc(EngineCore):
         identity = self.engine_index.to_bytes(length=2, byteorder="little")
         self.engines_running = False
         self.shutdown_state = EngineShutdownState.RUNNING
+        # Monotonic time at which shutdown aborts the remaining requests.
+        self._shutdown_deadline = float("inf")
         self.reject_new_requests = False
         # Restores suffix this id, which already has the DP rank.
         kv_transfer_config = vllm_config.kv_transfer_config
@@ -2003,33 +2011,35 @@ class EngineCoreProc(EngineCore):
             mode = "abort" if shutdown_timeout == 0 else "drain"
 
             logger.info(
-                "[shutdown] EngineCore: start mode=%s timeout=%ds",
+                "[shutdown] EngineCore: start mode=%s timeout=%ds "
+                "in-flight requests count=%d",
                 mode,
                 shutdown_timeout,
+                self.scheduler.get_num_unfinished_requests(),
             )
 
-            if shutdown_timeout == 0:
-                num_requests = self.scheduler.get_num_unfinished_requests()
-                if num_requests > 0:
-                    logger.info(
-                        "[shutdown] EngineCore: aborting in-flight requests count=%d",
-                        num_requests,
-                    )
-                aborted_reqs = self.scheduler.finish_requests(
-                    None, RequestStatus.FINISHED_ABORTED
-                )
-                self._send_abort_outputs(aborted_reqs)
-            else:
-                num_requests = self.scheduler.get_num_unfinished_requests()
-                if num_requests > 0:
-                    logger.info(
-                        "[shutdown] EngineCore: draining in-flight requests "
-                        "count=%d timeout=%ds",
-                        num_requests,
-                        shutdown_timeout,
-                    )
-
+            # A repeated signal must not extend the deadline.
+            self._shutdown_deadline = min(
+                self._shutdown_deadline, time.monotonic() + shutdown_timeout
+            )
             self.shutdown_state = EngineShutdownState.SHUTTING_DOWN
+
+        if time.monotonic() >= self._shutdown_deadline:
+            aborted_reqs = self.scheduler.finish_requests(
+                None, RequestStatus.FINISHED_ABORTED
+            )
+            if aborted_reqs:
+                logger.info(
+                    "[shutdown] EngineCore: aborting in-flight requests count=%d",
+                    len(aborted_reqs),
+                )
+                for request in aborted_reqs:
+                    self._send_finish_outputs_to_client(
+                        [request.request_id],
+                        request.client_index,
+                        FinishReason.ERROR,
+                        ENGINE_SHUTTING_DOWN_ERROR,
+                    )
 
         # Exit when no work remaining
         if not self.has_work():
@@ -2084,7 +2094,7 @@ class EngineCoreProc(EngineCore):
             return
         elif request_type == EngineCoreRequestType.ADD:
             req, request_wave = request
-            if self._reject_add_in_shutdown(req) or self._reject_add_while_paused(req):
+            if self._reject_add(req):
                 return
             self.add_request(req, request_wave)
         elif request_type == EngineCoreRequestType.ABORT:
@@ -2118,29 +2128,27 @@ class EngineCoreProc(EngineCore):
                 "Unrecognized input request type encountered: %s", request_type
             )
 
-    def _reject_add_in_shutdown(self, request: Request) -> bool:
-        if self.shutdown_state == EngineShutdownState.RUNNING:
+    def _reject_add(self, request: Request) -> bool:
+        """Reject new requests with a retryable error while the engine is
+        shutting down or paused."""
+        if self.shutdown_state != EngineShutdownState.RUNNING:
+            error = ENGINE_SHUTTING_DOWN_ERROR
+        elif self.reject_new_requests:
+            error = RequestError(
+                code="engine_paused",
+                message="Generation is paused. Please retry after it resumes.",
+                retryable=True,
+            )
+        else:
+            return False
+        # KV cleanup markers and inputs to open streaming sessions are not new work.
+        if request.abort_immediately or self.scheduler.has_request(request.request_id):
             return False
 
         logger.debug(
-            "[shutdown] EngineCore: rejecting new request request_id=%s",
+            "EngineCore: rejecting new request request_id=%s code=%s",
             request.request_id,
-        )
-        self._send_abort_outputs_to_client([request.request_id], request.client_index)
-        return True
-
-    def _reject_add_while_paused(self, request: Request) -> bool:
-        # KV cleanup markers and inputs to open streaming sessions are not new work.
-        if (
-            not self.reject_new_requests
-            or request.abort_immediately
-            or self.scheduler.has_request(request.request_id)
-        ):
-            return False
-        error = RequestError(
-            code="engine_paused",
-            message="Generation is paused. Please retry after it resumes.",
-            retryable=True,
+            error.code,
         )
         self._send_finish_outputs_to_client(
             [request.request_id], request.client_index, FinishReason.ERROR, error
@@ -2817,6 +2825,7 @@ class DPEngineCoreProc(EngineCoreProc):
                 self.current_wave = request_wave
             if (
                 not self.engines_running
+                and not request.abort_immediately  # needs no model execution
                 and self.scheduler.pause_state == PauseState.UNPAUSED
             ):
                 # Engines alone start waves: have the coordinator wake the others.
