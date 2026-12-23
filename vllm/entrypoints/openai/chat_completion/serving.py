@@ -69,6 +69,7 @@ from vllm.renderers.chat_utils import (
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.sampling_params import BeamSearchParams, SamplingParams
 from vllm.tokenizers import TokenizerLike
+from vllm.utils.async_utils import make_async_with_semaphore
 from vllm.utils.collection_utils import as_list
 from vllm.utils.serial_utils import numpy2base64
 
@@ -144,6 +145,7 @@ class OpenAIServingChat(GenerateBaseServing):
         enable_log_deltas: bool = True,
         default_chat_template_kwargs: dict[str, Any] | None = None,
         enable_per_request_metrics: bool = False,
+        parse_semaphore: asyncio.Semaphore | None = None,
     ) -> None:
         super().__init__(
             engine_client=engine_client,
@@ -153,6 +155,16 @@ class OpenAIServingChat(GenerateBaseServing):
         )
 
         self.online_renderer = online_renderer
+        # Admit one parser job at a time so long responses do not fill the
+        # shared renderer pool or multiply Python parser GIL contention. API
+        # handlers sharing a renderer also share this semaphore.
+        if parse_semaphore is None:
+            parse_semaphore = asyncio.Semaphore(1)
+        self._parse_full_response_async = make_async_with_semaphore(
+            self._parse_full_response,
+            executor=self.renderer._executor,
+            semaphore=parse_semaphore,
+        )
         self.response_role = response_role
         self.chat_template = chat_template
         self.chat_template_content_format: Final = chat_template_content_format
@@ -960,6 +972,21 @@ class OpenAIServingChat(GenerateBaseServing):
             logger.exception("Error in chat completion stream generator.")
             yield self.create_error_response(e)
 
+    def _parse_full_response(
+        self,
+        parser: Parser,
+        text: str,
+        request: ChatCompletionRequest,
+        token_ids: GenericSequence[int],
+    ) -> tuple[str | None, str | None, list[FunctionCall] | None, int]:
+        reasoning, content, tool_calls = parser.parse(
+            text,
+            request,
+            enable_auto_tools=self.enable_auto_tools,
+            model_output_token_ids=token_ids,
+        )
+        return reasoning, content, tool_calls, parser.count_reasoning_tokens(token_ids)
+
     async def chat_completion_full_generator(
         self,
         request: ChatCompletionRequest,
@@ -1020,14 +1047,16 @@ class OpenAIServingChat(GenerateBaseServing):
                 logprobs = None
 
             if parser is not None:
-                reasoning, content, tool_calls = parser.parse(
-                    output.text,
-                    request,
-                    enable_auto_tools=self.enable_auto_tools,
-                    model_output_token_ids=token_ids,
+                (
+                    reasoning,
+                    content,
+                    tool_calls,
+                    reasoning_tokens,
+                ) = await self._parse_full_response_async(
+                    parser, output.text, request, token_ids
                 )
                 suppress_metadata = not request.include_reasoning and parser is not None
-                total_reasoning_tokens += parser.count_reasoning_tokens(token_ids)
+                total_reasoning_tokens += reasoning_tokens
                 if suppress_metadata:
                     logprobs = None
             else:

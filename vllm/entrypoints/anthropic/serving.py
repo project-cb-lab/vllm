@@ -5,6 +5,7 @@
 
 """Anthropic Messages API serving handler."""
 
+import asyncio
 import json
 import logging
 import time
@@ -244,6 +245,7 @@ class AnthropicServingMessages(OpenAIServingChat):
         enable_log_deltas: bool = True,
         default_chat_template_kwargs: dict[str, Any] | None = None,
         disabled_thinking_effort: AnthropicDisabledThinkingEffortOption = "auto",
+        parse_semaphore: asyncio.Semaphore | None = None,
     ):
         super().__init__(
             engine_client=engine_client,
@@ -262,6 +264,7 @@ class AnthropicServingMessages(OpenAIServingChat):
             enable_force_include_usage=enable_force_include_usage,
             enable_log_outputs=enable_log_outputs,
             enable_log_deltas=enable_log_deltas,
+            parse_semaphore=parse_semaphore,
             default_chat_template_kwargs=default_chat_template_kwargs,
         )
         self._merge_inline_system = self._should_merge_inline_system(online_renderer)
