@@ -67,6 +67,7 @@ from vllm.renderers.types import ChatTemplateConfig
 from vllm.tokenizers import get_tokenizer
 from vllm.tokenizers.mistral import MistralTokenizer
 from vllm.tokenizers.registry import cached_tokenizer_from_config
+from vllm.utils.async_utils import make_async
 from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.metrics.stats import RequestStateStats
 
@@ -1213,6 +1214,7 @@ async def test_chat_full_generator_gives_each_choice_parser_the_prompt():
     serving = _build_minimal_metrics_serving_chat(enable_per_request_metrics=False)
     serving.parser_cls = RecordingParser
     serving.model_config = None
+    serving._parse_full_response_async = make_async(serving._parse_full_response)
     serving.online_renderer = MagicMock()
     serving.renderer = MagicMock(chat_template_config=None)
     serving.renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
