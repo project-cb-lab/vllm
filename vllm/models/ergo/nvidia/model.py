@@ -149,7 +149,7 @@ class ErgoDecoderLayer(nn.Module):
         elif isinstance(self.feed_forward, ErgoMLP):
             ffn_output = self.feed_forward(ffn_input, sequence_parallel)
         else:
-            ffn_output = self.feed_forward(ffn_input)
+            ffn_output, shared = self.feed_forward(ffn_input)
         if shared is not None:
             shared_scale = self.feed_forward.shared_expert_output_norm.scale
         return residual_norm(

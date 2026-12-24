@@ -524,6 +524,14 @@ Some models are supported only via the [Transformers modeling backend](#transfor
 !!! note
     LoRA on `BeamForCausalLM` has been validated with BF16 checkpoints only.
 
+!!! note
+    On NVIDIA Hopper, run `Amazon-FMR/Ergo` (MXFP4) with
+    `--enable-expert-parallel --moe-backend deep_gemm_mega_moe` to use MegaMoE
+    for the routed experts. The shared expert runs separately with tensor
+    parallelism. When reloading a routed projection, send its weight and scale
+    together. Packing for Hopper can round small FP4 values to fit the kernel's
+    scale range.
+
 ## List of Multimodal Language Models
 
 The following modalities are supported depending on the model:
