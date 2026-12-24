@@ -151,6 +151,7 @@ async def test_scale_out_reuses_token_counting_effort_probe():
     renderer = MagicMock()
     renderer.model_config.is_encoder_decoder = False
     renderer.model_config.get_diff_sampling_param.return_value = {}
+    renderer.model_config.get_override_max_tokens.return_value = None
     renderer.chat_template = None
 
     async def render_chat(request, raw_request=None, **kwargs):
@@ -1186,6 +1187,33 @@ async def test_messages_render_tool_search_result_for_deepseek_v41(
         "<tool_result>notes</tool_result><｜System｜>\n\n### Updated Tool Schemas\n\n"
         '{"name": "get_weather", "parameters": {"type": "object"}}<｜Assistant｜>'
     ) in detokenize.json()["prompt"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("token", ["<think>", "<｜deepseek_image｜>"])
+async def test_chat_render_keeps_reserved_tokens_as_text_for_deepseek_v41(
+    deepseek_v41_server, token
+):
+    """As in deepseek-recipe, a reserved token in client text is plain text."""
+    async with httpx.AsyncClient(
+        base_url=deepseek_v41_server.url_for(""), timeout=30.0
+    ) as client:
+        tokenize = await client.post("/tokenize", json={"prompt": token})
+        assert tokenize.status_code == 200, tokenize.text
+        token_id = tokenize.json()["tokens"][-1]
+
+        async def count(text):
+            render = await client.post(
+                "/v1/chat/completions/render",
+                json={
+                    "model": DEEPSEEK_V41_MODEL_NAME,
+                    "messages": [{"role": "user", "content": text}],
+                },
+            )
+            assert render.status_code == 200, render.text
+            return render.json()["token_ids"].count(token_id)
+
+        assert await count(f"a {token} b") == await count("a b")
 
 
 @pytest.mark.asyncio
