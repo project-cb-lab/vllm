@@ -23,6 +23,7 @@ from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
     fused_topk_bias,
 )
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
+from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 
 from ..configs import ErgoConfig
@@ -41,6 +42,7 @@ def trtllm_max_tokens(vllm_config: VllmConfig) -> int:
     parallel_config = vllm_config.parallel_config
     if not (
         vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
+        and current_platform.is_device_capability_family(100)
         and isinstance(vllm_config.quant_config, Mxfp4Config)
         and parallel_config.enable_expert_parallel
         and not parallel_config.enable_eplb
