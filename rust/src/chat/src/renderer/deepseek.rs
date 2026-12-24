@@ -800,7 +800,7 @@ fn encode_arguments_to_dsml(
     // V4.1's reference encoding keeps the grounding tokens in argument keys
     // and values, as in other replayed assistant text; V4 writes them as
     // plain text, as deepseek-recipe does for both.
-    let write_text = |out: &mut PromptWriter<'_>, text: &str| match dialect {
+    let write_text = |out: &mut DsPromptWriter<'_>, text: &str| match dialect {
         DsDialect::V4 => out.ordinary(text),
         DsDialect::V41 => out.assistant(text),
     };
