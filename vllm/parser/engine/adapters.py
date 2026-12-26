@@ -77,6 +77,9 @@ class ParserEngineReasoningAdapter(ReasoningParser):
             self._counting_parser_engine.set_prompt_token_ids(prompt_token_ids)
             self._counted_token_ids = []
 
+    def set_output_token_ids(self, token_ids: Sequence[int]) -> None:
+        self._parser_engine.set_output_token_ids(token_ids)
+
     def adjust_initial_state_from_prompt(self, prompt_token_ids: Sequence[int]) -> None:
         self._parser_engine.adjust_initial_state_from_prompt(prompt_token_ids)
 
@@ -247,6 +250,9 @@ class ParserEngineToolAdapter(ToolParser):
     @skip_reasoning_parsing.setter
     def skip_reasoning_parsing(self, value: bool) -> None:
         self._parser_engine.skip_reasoning_parsing = value
+
+    def set_output_token_ids(self, token_ids: Sequence[int]) -> None:
+        self._parser_engine.set_output_token_ids(token_ids)
 
     def adjust_request(
         self,

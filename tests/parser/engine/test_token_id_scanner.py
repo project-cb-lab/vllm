@@ -9,6 +9,7 @@ import pytest
 from vllm.parser.engine.events import EventType
 from vllm.parser.engine.streaming_parser_engine import StreamingParserEngine
 from vllm.parser.engine.token_id_scanner import (
+    DROP_TERMINAL,
     PreLexedTerminal,
     TextChunk,
     TokenIDScanner,
@@ -1015,3 +1016,52 @@ class TestRebuildFromAnchorsCascadingDeferral:
         assert bare_scanner._deferred_post_text == "more"
         assert len(bare_scanner._deferred_terminals) == 1
         assert bare_scanner._deferred_terminals[0].terminal == "THINK_END"
+
+
+class TestLookalikeAfterAnchor:
+    """Ordinary text spelling a special token must not move its anchor."""
+
+    EOS = "<eos>"
+    EOS_ID = 112
+
+    @pytest.fixture
+    def lookalike_scanner(self):
+        texts = {CHANNEL_END_ID: CHANNEL_END, self.EOS_ID: self.EOS}
+        # Three byte-fallback tokens that only decode together, to "杭".
+        texts |= {1: "\ufffd", 2: "\ufffd", 3: "\ufffd"}
+        texts |= {4: "a", 5: "<", 6: "channel|>", 7: "eos>", 8: " b"}
+        tok = MagicMock()
+        tok.decode.side_effect = lambda ids: texts[ids[0]]
+        return TokenIDScanner(
+            {CHANNEL_END_ID: "THINK_END", self.EOS_ID: DROP_TERMINAL}, tok
+        )
+
+    @staticmethod
+    def pieces(items):
+        return [
+            it.text if isinstance(it, TextChunk) else (it.terminal,) for it in items
+        ]
+
+    @pytest.mark.parametrize("before", [True, False])
+    def test_lookalike_with_context_dependent_decoding(self, lookalike_scanner, before):
+        lookalike = [5, 6] if before else []
+        ids = [1, 2, 3, *lookalike, CHANNEL_END_ID, 4, 5, 6, 8]
+        prefix = "杭" + (CHANNEL_END if before else "")
+        text = f"{prefix}{CHANNEL_END}a{CHANNEL_END} b"
+
+        items = lookalike_scanner.scan(text, ids)
+
+        assert self.pieces(items) == [prefix, ("THINK_END",), f"a{CHANNEL_END} b"]
+
+    @pytest.mark.parametrize("holdback", ["", "held "])
+    @pytest.mark.parametrize("tail", [[], [8]])
+    def test_absent_eos_does_not_consume_lookalike(
+        self, lookalike_scanner, holdback, tail
+    ):
+        text = f"{holdback}a{self.EOS}" + (" b" if tail else "")
+
+        items = lookalike_scanner.scan(text, [4, 5, 7, *tail, self.EOS_ID])
+
+        assert "".join(self.pieces(items)) == text
+        flushed = lookalike_scanner.flush_pending()
+        assert self.pieces(flushed) == [(DROP_TERMINAL,)]

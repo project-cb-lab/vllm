@@ -298,3 +298,78 @@ def test_long_string_argument_streams_before_close():
     ]
     assert len(arg_chunks) > len(body) // 64
     assert json.loads("".join(arg_chunks)) == {"text": body}
+
+
+EOS = "<｜end▁of▁sentence｜>"
+THINK, THINK_END = "<think>", "</think>"
+LITERAL_CALL = (
+    '<｜DSML｜ calls>\n<｜DSML｜ invoke name="get_weather">\n'
+    '<｜DSML｜ parameter name="city" string="true">hi <think> there'
+    "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+)
+
+
+class _SpecialEosTokenizer(MockTokenizer):
+    all_special_tokens = [EOS]
+    all_special_ids = [1]
+
+
+def tokenize(*parts):
+    """Each `str` becomes ordinary one-character tokens, each `int` a special one."""
+    vocab = {EOS: 1, THINK: 50, THINK_END: 51, "<｜User｜>": 54, "<｜Assistant｜>": 55}
+    names = {tid: text for text, tid in vocab.items()}
+    tokens: list[tuple[int, str]] = []
+    for part in parts:
+        if isinstance(part, int):
+            tokens.append((part, names[part]))
+        else:
+            tokens.extend((1000 + ord(char), char) for char in part)
+    return _SpecialEosTokenizer(vocab, tokens), tokens
+
+
+@pytest.mark.parametrize("eos_in_text", [False, True])
+@pytest.mark.parametrize(
+    "reasoning,answer,arguments",
+    [
+        ("plan", "a <think>x</think> b", None),
+        ("say <think>x</think>", "done", None),
+        ("a </think>", f"b </think> {EOS} c", None),
+        ("plan", f"ends with {EOS}", None),
+        ("hi <think> there", LITERAL_CALL, {"city": "hi <think> there"}),
+    ],
+)
+def test_complete_output_keeps_literal_special_token_text(
+    reasoning, answer, arguments, eos_in_text
+):
+    tokenizer, tokens = tokenize(reasoning, 51, answer, 1)
+    text = "".join(piece for _, piece in (tokens if eos_in_text else tokens[:-1]))
+
+    parsed_reasoning, parsed_content, tool_calls = parser_for(
+        tokenizer, {"thinking": True}
+    ).parse(
+        text,
+        _test_request(tools=DUMMY_TOOLS),
+        enable_auto_tools=True,
+        model_output_token_ids=[tid for tid, _ in tokens],
+    )
+
+    assert parsed_reasoning == reasoning
+    if arguments is None:
+        assert parsed_content == answer
+        assert not tool_calls
+    else:
+        assert not parsed_content
+        assert [json.loads(call.arguments) for call in tool_calls] == [arguments]
+
+
+def test_complete_output_cut_by_stop_string_matches_by_text():
+    tokenizer, tokens = tokenize("plan", 51, "answer STOP", 1)
+
+    reasoning, content, _ = parser_for(tokenizer, {"thinking": True}).parse(
+        "plan</think>answer ",
+        _test_request(tools=DUMMY_TOOLS),
+        enable_auto_tools=True,
+        model_output_token_ids=[tid for tid, _ in tokens],
+    )
+
+    assert (reasoning, content) == ("plan", "answer ")
