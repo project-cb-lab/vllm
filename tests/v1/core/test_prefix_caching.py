@@ -3105,6 +3105,145 @@ def test_prefill_hybrid_model_mamba_align():
     manager.free(req0)
 
 
+@pytest.mark.parametrize("same_step_hits", [True, False])
+def test_sliding_window_same_step_hits(same_step_hits: bool):
+    """A request whose prompt another request scheduled in the same step
+    prefills hits that request's blocks before they are computed. Attention
+    windows (the default) take the hit at once; a state one launch writes and
+    reads (`same_step_hits=False`, Inkling's short conv) waits a step."""
+    block_size = 16
+    spec = AttentionSpec(
+        block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=30,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(["attn"], spec),
+            new_kv_cache_group(
+                ["conv"],
+                sliding_window_layer(spec, 4, same_step_hits=same_step_hits),
+            ),
+        ],
+    )
+    manager = make_kv_cache_manager(
+        kv_cache_config,
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+    prompt = list(range(3 * block_size + 5))
+    first = make_request("0", prompt, block_size, sha256)
+    copy = make_request("1", prompt, block_size, sha256)
+
+    manager.new_step_starts()
+    blocks, num_computed, _ = manager.get_computed_blocks(first)
+    assert manager.allocate_slots(first, len(prompt), num_computed, blocks)
+    blocks, num_computed, _ = manager.get_computed_blocks(copy)
+    assert num_computed == 3 * block_size
+    allocated = manager.allocate_slots(
+        copy, len(prompt) - num_computed, num_computed, blocks
+    )
+    assert (allocated is not None) == same_step_hits
+
+    if not same_step_hits:
+        manager.new_step_starts()
+        blocks, num_computed, _ = manager.get_computed_blocks(copy)
+        assert num_computed == 3 * block_size
+        assert manager.allocate_slots(
+            copy, len(prompt) - num_computed, num_computed, blocks
+        )
+
+
+def test_sliding_window_same_step_duplicate_keeps_warm_hit():
+    """Deferral tracks physical block_ids, not hashes: if a request skips cache
+    reads and publishes a same-step duplicate with the same hash as an older
+    warm block, a hit on the warm block still proceeds while a hit on the
+    same-step duplicate waits a step."""
+    block_size = 16
+    spec = AttentionSpec(
+        block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=40,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(["attn"], spec),
+            new_kv_cache_group(
+                ["conv"],
+                sliding_window_layer(spec, 4, same_step_hits=False),
+            ),
+        ],
+    )
+    manager = make_kv_cache_manager(
+        kv_cache_config,
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+    prompt = list(range(3 * block_size + 5))
+
+    # Step 1: publish a warm block.
+    warm = make_request("warm", prompt, block_size, sha256)
+    manager.new_step_starts()
+    blocks, num_computed, _ = manager.get_computed_blocks(warm)
+    assert manager.allocate_slots(warm, len(prompt), num_computed, blocks)
+    warm_conv_block = manager.get_blocks(warm.request_id).blocks[1][2]
+    assert warm_conv_block.block_hash is not None
+
+    # Step 2: a request that skips cache reads publishes a duplicate physical
+    # block under the same hash.
+    manager.new_step_starts()
+    skip_read = make_request(
+        "skip_read",
+        prompt,
+        block_size,
+        sha256,
+        sampling_params=SamplingParams(skip_reading_prefix_cache=True),
+    )
+    blocks, num_computed, _ = manager.get_computed_blocks(skip_read)
+    assert num_computed == 0
+    assert manager.allocate_slots(skip_read, len(prompt), num_computed, blocks)
+    dup_conv_block = manager.get_blocks(skip_read.request_id).blocks[1][2]
+    assert dup_conv_block.block_id != warm_conv_block.block_id
+    assert dup_conv_block.block_hash == warm_conv_block.block_hash
+
+    # A reader hitting the original warm block is not deferred.
+    reader = make_request("reader", prompt, block_size, sha256)
+    blocks, num_computed, _ = manager.get_computed_blocks(reader)
+    assert num_computed == 3 * block_size
+    assert blocks.blocks[1][-1].block_id == warm_conv_block.block_id
+    assert (
+        manager.allocate_slots(reader, len(prompt) - num_computed, num_computed, blocks)
+        is not None
+    )
+
+    # Evicting the warm block exposes the same-step duplicate, which must wait.
+    manager.evict_blocks({warm_conv_block.block_id})
+    deferred = make_request("deferred", prompt, block_size, sha256)
+    blocks, num_computed, _ = manager.get_computed_blocks(deferred)
+    assert num_computed == 3 * block_size
+    assert blocks.blocks[1][-1].block_id == dup_conv_block.block_id
+    assert (
+        manager.allocate_slots(
+            deferred, len(prompt) - num_computed, num_computed, blocks
+        )
+        is None
+    )
+
+    # Step 3: once the duplicate has been computed, it is safe to hit.
+    manager.new_step_starts()
+    blocks, num_computed, _ = manager.get_computed_blocks(deferred)
+    assert num_computed == 3 * block_size
+    assert blocks.blocks[1][-1].block_id == dup_conv_block.block_id
+    assert (
+        manager.allocate_slots(
+            deferred, len(prompt) - num_computed, num_computed, blocks
+        )
+        is not None
+    )
+
+
 def test_hybrid_cache_mamba_align_shared_prefix_detection():
     """Test shared prefix detection heuristic for mamba align cache mode
 
@@ -7616,6 +7755,113 @@ def test_mamba_deprioritize_preserves_shared_fork_fallback():
     pool.get_new_blocks(num_uncached + 1)
     assert pool.get_cached_block(branch_b.block_hashes[4], [1]) is None
     assert pool.get_cached_block(root_a.block_hashes[1], [1]) is not None
+
+
+@pytest.mark.parametrize("tokens", [256, 257, 260, 261, 546, 8192, 8193])
+def test_short_conv_nixl_handoff(tokens):
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_scheduler import (
+        _handoff_tail,
+    )
+    from vllm.v1.core.single_type_kv_cache_manager import NixlShortConvStateManager
+
+    def manager(role):
+        spec = dict(num_kv_heads=1, head_size=1, dtype=torch.float32)
+        groups = [
+            new_kv_cache_group(["full"], AttentionSpec(block_size=256, **spec)),
+            new_kv_cache_group(
+                ["conv"],
+                NixlShortConvStateManager.layer_config(
+                    AttentionSpec(block_size=4, **spec),
+                    sliding_window=4,
+                    nixl_handoff=role,
+                    max_in_flight_steps=2,
+                ),
+            ),
+        ]
+        return make_kv_cache_manager(
+            KVCacheConfig(num_blocks=512, kv_cache_tensors=[], kv_cache_groups=groups),
+            max_model_len=16384,
+            hash_block_size=4,
+            enable_caching=True,
+            retention_interval=0,
+        )
+
+    p, d = manager("producer"), manager("consumer")
+    request = make_request("test", list(range(tokens)), 4, sha256)
+    p.new_step_starts()
+    d.new_step_starts()
+    assert p.allocate_slots(request, tokens) is not None
+    p.remove_skipped_blocks("test", tokens, tokens)
+    ids = p.get_block_ids_for_computed_tokens("test", tokens)[1]
+    replay = tokens // 256 * 64 - 1
+    expected = set(range(max(0, tokens - 4) // 4, (tokens + 3) // 4))
+    if replay >= 0:
+        expected.add(replay)
+    assert _handoff_tail(ids[-66:], tokens) == [ids[i] for i in sorted(expected)]
+
+    assert (
+        d.allocate_slots(
+            request, 0, num_external_computed_tokens=tokens, delay_cache_blocks=True
+        )
+        is not None
+    )
+    blocks = d.get_blocks("test").blocks[1]
+    assert {i for i, b in enumerate(blocks) if not b.is_null} == expected
+    request.num_computed_tokens = tokens
+    assert d.allocate_slots(request, 24) is not None
+    d.remove_skipped_blocks("test", tokens + 16, tokens)
+    blocks = d.get_blocks("test").blocks[1]
+    assert all(b.is_null for b in blocks[: (tokens + 16 - 3) // 4])
+    assert all(not b.is_null for b in blocks[(tokens + 16 - 3) // 4 :])
+
+
+@pytest.mark.parametrize(
+    "tokens, hit",
+    [(256, 255), (1280, 1279), (1536, 1535), (1536, 1280), (1537, 1536), (1667, 1536)],
+)
+def test_short_conv_nixl_handoff_after_cpu_hit(tokens, hit):
+    """A load that ends right before an aligned prompt end still hands off."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_scheduler import (
+        _handoff_tail,
+    )
+    from vllm.v1.core.single_type_kv_cache_manager import NixlShortConvStateManager
+
+    spec = dict(num_kv_heads=1, head_size=1, dtype=torch.float32)
+    groups = [
+        new_kv_cache_group(["full"], AttentionSpec(block_size=256, **spec)),
+        new_kv_cache_group(
+            ["conv"],
+            NixlShortConvStateManager.layer_config(
+                AttentionSpec(block_size=4, **spec),
+                sliding_window=4,
+                nixl_handoff="producer",
+                max_in_flight_steps=2,
+            ),
+        ),
+    ]
+    p = make_kv_cache_manager(
+        KVCacheConfig(num_blocks=512, kv_cache_tensors=[], kv_cache_groups=groups),
+        max_model_len=16384,
+        hash_block_size=4,
+        enable_caching=True,
+        retention_interval=0,
+    )
+    request = make_request("test", list(range(tokens)), 4, sha256)
+    p.new_step_starts()
+    assert (
+        p.allocate_slots(
+            request, 0, num_external_computed_tokens=hit, delay_cache_blocks=True
+        )
+        is not None
+    )
+    request.num_computed_tokens = hit
+    p.new_step_starts()
+    p.remove_skipped_blocks("test", hit, tokens)
+    assert p.allocate_slots(request, tokens - hit) is not None
+    p.remove_skipped_blocks("test", tokens, tokens)
+    ids = p.get_block_ids_for_computed_tokens("test", tokens)[1]
+    needed = NixlShortConvStateManager.handoff_blocks(tokens)
+    assert _handoff_tail(ids[-66:], tokens) == [ids[i] for i in needed]
 
 
 def _short_conv_kv_cache_manager(

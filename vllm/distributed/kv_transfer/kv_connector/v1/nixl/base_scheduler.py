@@ -37,6 +37,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import make_zmq_path
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
+    INKLING_REPLAY_TOKENS,
     FullAttentionManager,
     MambaManager,
     SlidingWindowManager,
@@ -106,8 +107,9 @@ class NixlBaseConnectorScheduler:
             )
         )
         self._has_mamba = kv_cache_config.has_mamba_layers
-        self._bounded_replay = any(
-            g.prefix_replay_tokens > 0 for g in kv_cache_config.kv_cache_groups
+        self._has_sliding_window = any(
+            issubclass(g.manager_cls, SlidingWindowManager)
+            for g in kv_cache_config.kv_cache_groups
         )
 
         # Set by `bind_kv_cache_manager`, see `_num_prefill_backoff_tokens`.
@@ -150,7 +152,10 @@ class NixlBaseConnectorScheduler:
         # Gather Sliding Window sizes for each kv cache group (if any) in number of
         # blocks per KV cache group. This is used to clip the local attention window.
         sw_sizes_tokens: list[tuple[int, int]] = [
-            (p.sliding_window, g.block_size)
+            (
+                p.sliding_window + (INKLING_REPLAY_TOKENS if p.nixl_handoff else 0),
+                g.block_size,
+            )
             if isinstance(p := g.manager_config.params, SlidingWindowManager.Params)
             else (0, self.block_size)
             for g in kv_cache_config.transfer_groups
@@ -460,16 +465,17 @@ class NixlBaseConnectorScheduler:
         """Trailing prompt tokens the prefiller must not compute; the decoder
         recomputes them locally.
 
-        Mamba needs h(N-1) so the decoder can derive h(N) itself. DSV41's sliding
-        window under bounded replay is not replayed after a P/D load, so it must
-        be laid out for the token the decoder recomputes. Multi-module
+        Mamba needs h(N-1) so the decoder can derive h(N) itself. A sliding
+        window must be laid out for the token the decoder recomputes: the
+        prefiller keeps the window of its next token, which lacks the oldest
+        token the recomputed one reads. Multi-module
         MTP needs to keep its whole lookahead window off of the prefiller, which
         would otherwise embed the unverified drafts in the MTP layer's KV cache. The
         decoder would never rebuild them, because the update is sized by the rejection
         count, which is zero for the first decode.
         """
         return max(
-            1 if self._has_mamba or self._bounded_replay else 0,
+            1 if self._has_mamba or self._has_sliding_window else 0,
             self.vllm_config.num_reprefillable_tokens,
         )
 

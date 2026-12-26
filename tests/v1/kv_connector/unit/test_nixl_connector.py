@@ -5003,6 +5003,14 @@ def test_speculative_attention_backend_not_in_compatibility_hash():
 
 
 @pytest.mark.skip_global_cleanup
+def test_sparse_conv_compatibility_hash():
+    config = create_vllm_config()
+    dense = compute_nixl_compatibility_hash(config, "FLASH_ATTN")
+    sparse = compute_nixl_compatibility_hash(config, "FLASH_ATTN", sparse_conv=True)
+    assert dense != sparse
+
+
+@pytest.mark.skip_global_cleanup
 def test_transfer_mode_changes_compatibility_hash():
     # push (WRITE) and pull (READ) connectors use incompatible transfer
     # protocols, so their compatibility hashes must differ; identical modes
