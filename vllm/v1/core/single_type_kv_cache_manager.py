@@ -1205,7 +1205,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         # when freeing the history that decode may still need to replay.
         if self.nixl_handoff == "producer":
             processed_computed_tokens = round_down(
-                max(0, processed_computed_tokens - 1), INKLING_REPLAY_TOKENS
+                processed_computed_tokens, INKLING_REPLAY_TOKENS
             )
         super().remove_skipped_blocks(
             request_id, processed_computed_tokens, num_prompt_tokens
@@ -1486,9 +1486,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
 
         """
         if self.nixl_handoff == "consumer":
-            num_computed_tokens = round_down(
-                max(0, num_computed_tokens - 1), INKLING_REPLAY_TOKENS
-            )
+            num_computed_tokens = round_down(num_computed_tokens, INKLING_REPLAY_TOKENS)
         return max(0, num_computed_tokens - self.num_retained_tokens)
 
 
@@ -1933,10 +1931,15 @@ class NixlShortConvStateManager(ShortConvStateManager):
 
     @staticmethod
     def handoff_blocks(tokens: int) -> tuple[int, ...]:
-        """Convolution blocks needed to replay logits or the aligned prefix."""
+        """Convolution blocks for the aligned replay prefix and the next token.
+
+        Prefill stops one token short, so decode always computes the last prompt
+        token itself and an aligned `tokens` is its own replay boundary. A CPU
+        hit can end there, in which case no earlier boundary is loaded.
+        """
         if not tokens:
             return ()
-        replay = round_down(tokens - 1, INKLING_REPLAY_TOKENS) // 4 - 1
+        replay = round_down(tokens, INKLING_REPLAY_TOKENS) // 4 - 1
         first = max(0, tokens - 4) // 4
         live = tuple(range(first, cdiv(tokens, 4)))
         return (replay, *live) if 0 <= replay < first else live

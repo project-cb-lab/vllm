@@ -7793,7 +7793,7 @@ def test_short_conv_nixl_handoff(tokens):
     assert p.allocate_slots(request, tokens) is not None
     p.remove_skipped_blocks("test", tokens, tokens)
     ids = p.get_block_ids_for_computed_tokens("test", tokens)[1]
-    replay = (tokens - 1) // 256 * 64 - 1
+    replay = tokens // 256 * 64 - 1
     expected = set(range(max(0, tokens - 4) // 4, (tokens + 3) // 4))
     if replay >= 0:
         expected.add(replay)
@@ -7813,6 +7813,55 @@ def test_short_conv_nixl_handoff(tokens):
     blocks = d.get_blocks("test").blocks[1]
     assert all(b.is_null for b in blocks[: (tokens + 16 - 3) // 4])
     assert all(not b.is_null for b in blocks[(tokens + 16 - 3) // 4 :])
+
+
+@pytest.mark.parametrize(
+    "tokens, hit",
+    [(256, 255), (1280, 1279), (1536, 1535), (1536, 1280), (1537, 1536), (1667, 1536)],
+)
+def test_short_conv_nixl_handoff_after_cpu_hit(tokens, hit):
+    """A load that ends right before an aligned prompt end still hands off."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_scheduler import (
+        _handoff_tail,
+    )
+    from vllm.v1.core.single_type_kv_cache_manager import NixlShortConvStateManager
+
+    spec = dict(num_kv_heads=1, head_size=1, dtype=torch.float32)
+    groups = [
+        new_kv_cache_group(["full"], AttentionSpec(block_size=256, **spec)),
+        new_kv_cache_group(
+            ["conv"],
+            NixlShortConvStateManager.layer_config(
+                AttentionSpec(block_size=4, **spec),
+                sliding_window=4,
+                nixl_handoff="producer",
+                max_in_flight_steps=2,
+            ),
+        ),
+    ]
+    p = make_kv_cache_manager(
+        KVCacheConfig(num_blocks=512, kv_cache_tensors=[], kv_cache_groups=groups),
+        max_model_len=16384,
+        hash_block_size=4,
+        enable_caching=True,
+        retention_interval=0,
+    )
+    request = make_request("test", list(range(tokens)), 4, sha256)
+    p.new_step_starts()
+    assert (
+        p.allocate_slots(
+            request, 0, num_external_computed_tokens=hit, delay_cache_blocks=True
+        )
+        is not None
+    )
+    request.num_computed_tokens = hit
+    p.new_step_starts()
+    p.remove_skipped_blocks("test", hit, tokens)
+    assert p.allocate_slots(request, tokens - hit) is not None
+    p.remove_skipped_blocks("test", tokens, tokens)
+    ids = p.get_block_ids_for_computed_tokens("test", tokens)[1]
+    needed = NixlShortConvStateManager.handoff_blocks(tokens)
+    assert _handoff_tail(ids[-66:], tokens) == [ids[i] for i in needed]
 
 
 def _short_conv_kv_cache_manager(
