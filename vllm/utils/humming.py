@@ -109,6 +109,17 @@ def create_humming_locks(device: torch.device | str) -> torch.Tensor:
     )
 
 
+def without_stream_k(tuning_config: Any) -> Any:
+    """Return a copy of a Humming tuning config with stream-K off.
+
+    A tuning config is a single config dict or a list of
+    `[min_shape_m, max_shape_m, config]` entries.
+    """
+    if isinstance(tuning_config, dict):
+        return {**tuning_config, "use_stream_k": False}
+    return [[*entry[:-1], without_stream_k(entry[-1])] for entry in tuning_config]
+
+
 def __getattr__(name: str) -> Any:
     spec = _EXPORTS.get(name)
     if spec is None:
