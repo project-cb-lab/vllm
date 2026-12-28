@@ -66,6 +66,17 @@ vllm serve $MODEL --headless --data-parallel-size 4 --data-parallel-size-local 4
                   --data-parallel-address 10.99.48.128 --data-parallel-rpc-port 13345
 ```
 
+### Graceful shutdown
+
+On SIGTERM every node's engines drain their own in-flight requests, each bounded by that
+node's `--shutdown-timeout` (default `0`, which aborts them immediately). The head
+node's API server keeps streaming tokens from all engines — including the remote ones —
+until the drain deadline, so terminate all nodes together rather than the head first:
+once the head's API server is gone, requests on the remote engines have nothing
+streaming their tokens and are lost. Under
+[LeaderWorkerSet](../deployment/frameworks/lws.md) that means the non-default
+`podTerminationPolicy: Parallel`.
+
 This DP mode can also be used with Ray by specifying `--data-parallel-backend=ray`:
 
 ```bash

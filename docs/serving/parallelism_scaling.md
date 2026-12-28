@@ -158,6 +158,16 @@ vllm serve /path/to/the/model/in/the/container \
   --master-addr <HEAD_NODE_IP> --headless
 ```
 
+!!! note "Shutting down a multi-node deployment"
+    On SIGTERM the head node stops accepting requests and drains in-flight ones for up
+    to `--shutdown-timeout` (default `0`, which aborts them immediately). A `--headless`
+    worker node has no requests of its own, so it exits immediately on SIGTERM — its
+    `--shutdown-timeout` is not read — and the engine cannot generate once any rank is
+    gone. Terminate the head node first and let its drain finish before stopping the
+    worker nodes, or in-flight requests are cut mid-stream. Under
+    [LeaderWorkerSet](../deployment/frameworks/lws.md) this is the default
+    `podTerminationPolicy: Sequential`.
+
 ## Optimizing network communication for tensor parallelism
 
 Efficient tensor parallelism requires fast internode communication, preferably through high-speed network adapters such as InfiniBand.
