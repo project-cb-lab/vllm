@@ -26,11 +26,15 @@ Deploy the following yaml file `lws.yaml` (we have examples that use multiproces
           leaderWorkerTemplate:
             size: 2
             restartPolicy: RecreateGroupOnPodRestart
+            # one engine spans both pods: let the leader drain first (see
+            # "Graceful shutdown and podTerminationPolicy" below)
+            podTerminationPolicy: Sequential
             leaderTemplate:
               metadata:
                 labels:
                   role: leader
               spec:
+                terminationGracePeriodSeconds: 180
                 containers:
                   - name: vllm-leader
                     image: docker.io/vllm/vllm-openai:latest
@@ -40,7 +44,7 @@ Deploy the following yaml file `lws.yaml` (we have examples that use multiproces
                     command:
                       - sh
                       - -c
-                      - "vllm serve meta-llama/Meta-Llama-3.1-405B-Instruct --tensor-parallel-size 8 --pipeline-parallel-size $(LWS_GROUP_SIZE) --nnodes $(LWS_GROUP_SIZE) --node-rank $(LWS_WORKER_INDEX) --master-addr $(LWS_LEADER_ADDRESS) --port 8080"
+                      - "vllm serve meta-llama/Meta-Llama-3.1-405B-Instruct --tensor-parallel-size 8 --pipeline-parallel-size $(LWS_GROUP_SIZE) --nnodes $(LWS_GROUP_SIZE) --node-rank $(LWS_WORKER_INDEX) --master-addr $(LWS_LEADER_ADDRESS) --port 8080 --shutdown-timeout 120"
                     resources:
                       limits:
                         nvidia.com/gpu: "8"
@@ -66,13 +70,14 @@ Deploy the following yaml file `lws.yaml` (we have examples that use multiproces
                     sizeLimit: 15Gi
             workerTemplate:
               spec:
+                terminationGracePeriodSeconds: 180
                 containers:
                   - name: vllm-worker
                     image: docker.io/vllm/vllm-openai:latest
                     command:
                       - sh
                       - -c
-                      - "vllm serve meta-llama/Meta-Llama-3.1-405B-Instruct --tensor-parallel-size 8 --pipeline-parallel-size $(LWS_GROUP_SIZE) --nnodes $(LWS_GROUP_SIZE) --node-rank $(LWS_WORKER_INDEX) --master-addr $(LWS_LEADER_ADDRESS) --headless"
+                      - "vllm serve meta-llama/Meta-Llama-3.1-405B-Instruct --tensor-parallel-size 8 --pipeline-parallel-size $(LWS_GROUP_SIZE) --nnodes $(LWS_GROUP_SIZE) --node-rank $(LWS_WORKER_INDEX) --master-addr $(LWS_LEADER_ADDRESS) --headless --shutdown-timeout 120"
                     resources:
                       limits:
                         nvidia.com/gpu: "8"
@@ -310,3 +315,92 @@ The output should be similar to the following
       }
     }
     ```
+
+## Graceful shutdown and `podTerminationPolicy`
+
+LWS decides how the pods of one group stop through
+[`spec.leaderWorkerTemplate.podTerminationPolicy`](https://lws.sigs.k8s.io/docs/developer-guide/recreation/):
+
+| Value | Order |
+| --- | --- |
+| `Sequential` (default) | Workers are deleted only after the leader pod is fully gone |
+| `Parallel` | Leader and workers receive SIGTERM at the same time |
+
+Which policy is correct depends on whether **one engine spans the pods** or **each pod
+hosts its own engine set**. The rule of thumb: *SIGTERM should reach every process that
+owns in-flight requests, and must not reach — before the state-holder is done — any
+process whose death breaks someone else's drain.*
+
+### One engine across the pods (TP/PP): use `Sequential`
+
+With `--nnodes`, `--node-rank` and `--master-addr`, the workers run `--headless` and all
+ranks form a single engine. Only the leader holds requests: the API server and the
+EngineCore run there, and the headless workers are stateless co-processors.
+
+On SIGTERM, the leader stops accepting requests and drains in-flight ones for up to
+`--shutdown-timeout`, then force-kills the engine. A headless TP/PP worker has nothing
+to drain, so its SIGTERM handler exits immediately — `--shutdown-timeout` is not read
+on that code path (`run_headless()` when `node_rank_within_dp > 0`).
+
+That makes the deletion order decisive:
+
+- With `Parallel`, the workers are gone within seconds while the leader sits out its
+  whole drain against an engine that can no longer generate. Generation stops at that
+  point and every in-flight request is cut mid-stream.
+- With `Sequential` (the LWS default), workers are not deleted until the leader pod is
+  fully gone, so the engine keeps generating through the leader's whole drain and
+  requests that finish inside `--shutdown-timeout` complete normally.
+
+```yaml
+spec:
+  leaderWorkerTemplate:
+    # one engine spans the pods: let the leader drain first
+    podTerminationPolicy: Sequential
+```
+
+### One engine set per pod (headless data parallel): use `Parallel`
+
+With `--headless --data-parallel-size-local N`, each worker pod hosts complete DP
+engines that own their own requests. On SIGTERM, each node's engines drain
+independently, bounded by that node's `--shutdown-timeout` (`run_headless()` when
+`node_rank_within_dp == 0`).
+
+The leader is still the HTTP entry point: its API server proxies tokens from the remote
+engines to the clients. Deleting the head first (`Sequential`) orphans the workers'
+in-flight requests — nothing streams their tokens anymore — so they freeze and are cut.
+Deleting all pods together (`Parallel`) lets every node drain at the same time, and the
+head's API server streams everyone's tokens until they complete.
+
+```yaml
+spec:
+  leaderWorkerTemplate:
+    # every pod owns in-flight requests: drain them together
+    podTerminationPolicy: Parallel
+```
+
+### Set the timeout and the grace period
+
+- `--shutdown-timeout` defaults to `0`, which aborts in-flight requests immediately on
+  SIGTERM. Set it explicitly on **every** pod, leader and workers alike.
+- Size it against the longest expected in-flight request, plus margin. Requests that
+  outlast the timeout are cut at the deadline, whatever the policy.
+- `terminationGracePeriodSeconds` must exceed the timeout on every pod (for example
+  `--shutdown-timeout 120` with a grace period of 180 s), otherwise the kubelet
+  SIGKILLs the container mid-drain.
+- A rolling update, a leader deletion and a worker deletion all recreate the whole
+  group, and the first replacement of a running group still stops the old pods the old
+  way. Remove the group from serving (stop routing traffic to it) before updating it,
+  and wait until it is idle.
+
+### What happens per operational scenario
+
+| Event | One engine (TP/PP, `Sequential`) | DP engines per pod (`Parallel`) |
+| --- | --- | --- |
+| Leader deleted, or rolling update | Workers stay up; the leader drains; requests finish; then the workers are deleted and the group is replaced | All pods drain together; requests finish; then the group is replaced |
+| Worker pod deleted | The group is recreated: the leader is deleted immediately too, and in-flight requests are cut | The group is recreated: the leader is deleted immediately too, and in-flight requests are cut |
+| Any pod crashes | The surviving processes exit on their own (TP peer loss is self-detected) and the group is recreated | The other pods keep generating until the group is recreated |
+
+Crashes are policy-independent: the processes exit on their own before any deletion
+order applies, so recovery time is the same either way. Note that with a TP/PP engine
+every in-flight request dies with the engine as soon as any rank is lost, while a DP
+engine only loses the requests of the pod that failed.
