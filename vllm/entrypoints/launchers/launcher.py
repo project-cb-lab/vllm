@@ -276,6 +276,8 @@ async def serve_http(
         # engines: their exit is part of the shutdown, not a failure.
         server.shutdown_requested = True
         app.state.draining = True
+        if engine_client is not None:
+            engine_client.draining = True
 
     engine_client = app.state.engine_client
     watchdog_task = (
@@ -301,7 +303,7 @@ async def serve_http(
 
     async def handle_shutdown() -> None:
         await shutdown_event.wait()
-        app.state.draining = True
+        start_draining()
 
         if engine_client is not None:
             timeout = engine_client.vllm_config.shutdown_timeout
