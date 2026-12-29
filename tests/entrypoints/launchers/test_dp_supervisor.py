@@ -180,6 +180,16 @@ def test_build_multi_port_external_lb_child_args_sets_external_rank_server():
     assert child_args.api_server_count == 1
 
 
+def test_multi_port_external_lb_children_get_their_own_mm_shm_segment():
+    args = _make_unit_args(mm_shm_cache_buffer_name="vllm_mm_test")
+    names = {
+        _build_vllm_dp_server_args(args, local_rank=rank).mm_shm_cache_buffer_name
+        for rank in range(8)
+    }
+    assert len(names) == 8
+    assert args.mm_shm_cache_buffer_name == "vllm_mm_test"
+
+
 def test_run_vllm_dp_server_uses_python_server_by_default(monkeypatch):
     calls: list[str] = []
 

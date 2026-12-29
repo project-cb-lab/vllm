@@ -132,6 +132,10 @@ def _build_vllm_dp_server_args(
     child_args.data_parallel_supervisor_port = None
     child_args.api_server_count = 1
     child_args.device_ids = _build_device_ids(args, local_rank)
+    # The parser resolves one segment name, but every child creates its own.
+    shm_name = getattr(args, "mm_shm_cache_buffer_name", None)
+    if shm_name is not None:
+        child_args.mm_shm_cache_buffer_name = f"{shm_name}_{local_rank}"
     return child_args
 
 
