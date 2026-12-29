@@ -56,6 +56,7 @@ from vllm.utils.counter import AtomicCounter
 from vllm.utils.torch_utils import set_default_torch_num_threads
 from vllm.v1.metrics.stats import MultiModalCacheStats
 
+from .chat_utils import strip_claude_code_billing_header
 from .embed_utils import safe_load_prompt_embeds
 from .inputs import (
     DictPrompt,
@@ -1552,7 +1553,9 @@ class BaseRenderer(ABC, Generic[_T]):
             chat_params = replace(chat_params, media_io_kwargs=merged_media_io_kwargs)
 
         rendered = [
-            self.render_messages(conversation, chat_params)
+            self.render_messages(
+                strip_claude_code_billing_header(conversation), chat_params
+            )
             for conversation in conversations
         ]
 
@@ -1608,7 +1611,9 @@ class BaseRenderer(ABC, Generic[_T]):
             chat_params = replace(chat_params, media_io_kwargs=merged_media_io_kwargs)
 
         rendered = [
-            self.render_messages_async(conversation, chat_params)
+            self.render_messages_async(
+                strip_claude_code_billing_header(conversation), chat_params
+            )
             for conversation in conversations
         ]
 

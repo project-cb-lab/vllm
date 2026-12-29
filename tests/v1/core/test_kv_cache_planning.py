@@ -54,6 +54,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     HiSparseHotManager,
     HiSparseResidentManager,
     MambaManager,
+    ShortConvStateManager,
     SlidingWindowManager,
     get_kv_cache_kind,
 )
@@ -2113,6 +2114,36 @@ def test_unify_hybrid_promotes_manager_and_keeps_spec_class():
     assert promoted.spec == swa_mla.spec
 
 
+def test_unify_hybrid_rejects_same_step_hits_false():
+    """A sliding-window group with `same_step_hits=False` (Inkling's short conv)
+    cannot be promoted to `FullAttentionManager`: keeping every block does not
+    remove the single-launch read/write race, so disabling HMA must fail closed
+    rather than silently dropping `same_step_hits=False`."""
+    conv = sliding_window_layer(
+        new_kv_cache_spec(num_kv_heads=1, head_size=64, dtype=torch.bfloat16),
+        sliding_window=4,
+        same_step_hits=False,
+    )
+    layers = {
+        "full": new_kv_cache_layer(dtype=torch.bfloat16),
+        "swa": new_sliding_window_layer(sliding_window=1024, dtype=torch.bfloat16),
+        "conv": conv,
+    }
+    vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=1024))
+    vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = True
+    with pytest.raises(ValueError, match="Failed to promote local KV cache specs"):
+        get_kv_cache_groups(vllm_config, layers)
+
+    # A model whose layers are all `same_step_hits=False` already shares one
+    # block table and keeps its `SlidingWindowManager` intact.
+    conv_only = {"conv_0": conv, "conv_1": conv}
+    groups = get_kv_cache_groups(vllm_config, conv_only)
+    assert len(groups) == 1
+    assert groups[0].manager_cls is SlidingWindowManager
+    assert isinstance(groups[0].manager_config.params, SlidingWindowManager.Params)
+    assert groups[0].manager_config.params.same_step_hits is False
+
+
 def test_unify_kv_cache_spec_page_size_mamba():
     """Regression test for https://github.com/vllm-project/vllm/issues/43626.
 
@@ -2246,6 +2277,36 @@ def test_kv_cache_reserves_null_block_for_max_model_len(use_override):
         vllm_config, [{"layer1": full_layer(spec)}], available_memory
     )
     assert configs[0].num_blocks == 33
+
+
+def test_short_conv_cache_reserves_the_discard_block():
+    from vllm.v1.worker.worker_base import CompilationTimes
+
+    config = VllmConfig(model_config=ModelConfig(max_model_len=512))
+    config.cache_config.kv_cache_layout = "LBHNC"
+    spec = new_kv_cache_spec(block_size=16)
+    layers = {
+        "attn": full_layer(spec),
+        "conv": ShortConvStateManager.layer_config(
+            spec, sliding_window=4, max_in_flight_steps=2
+        ),
+    }
+    # 32 full-attention blocks, 9 conv blocks and two reserved IDs.
+    page = spec.page_size_bytes
+    with pytest.raises(ValueError, match="max seq len"):
+        get_kv_cache_configs(config, [layers], [42 * page])
+    caches = get_kv_cache_configs(config, [layers], [43 * page])
+    with pytest.raises(ValueError, match="max seq len"):
+        kv_cache_planning.shrink_kv_cache_configs(config, caches, 42)
+
+    config.model_config.original_max_model_len = -1
+    caches = get_kv_cache_configs(config, [layers], [43 * page])
+    assert config.model_config.max_model_len == 512
+    scheduler_cache = generate_scheduler_kv_cache_config(caches)
+    kv_cache_planning.finalize_extensible_kv_cache(
+        config, caches, scheduler_cache, [CompilationTimes(0.0, 0.0, num_kv_blocks=42)]
+    )
+    assert config.model_config.max_model_len == 496
 
 
 def test_auto_fit_max_model_len_reserves_null_block():

@@ -257,3 +257,26 @@ def test_render_chat_image_pil_matches_image_url(
 
     assert pil_prompt["prompt_token_ids"] == url_prompt["prompt_token_ids"]
     assert pil_prompt["mm_placeholders"] == url_prompt["mm_placeholders"]
+
+
+def test_render_chat_strips_billing_header() -> None:
+    """Mistral encodes the request's messages, not the parsed conversation."""
+    model_id = "mistralai/Mistral-Small-3.1-24B-Instruct-2503"
+    model_config = ModelConfig(model=model_id, max_model_len=4096)
+    renderer = MistralRenderer(
+        VllmConfig(model_config=model_config, device_config=DeviceConfig("cpu")),
+        tokenizer=MistralTokenizer.from_pretrained(model_id),
+    )
+
+    def render(system: str) -> list[int]:
+        messages: list[Any] = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": "hi"},
+        ]
+        _, (prompt,) = renderer.render_chat([messages], ChatParams())
+        return prompt["prompt_token_ids"]
+
+    header = "x-anthropic-billing-header: cc_version=2.1.0; cch=7adab;"
+    assert render(header + "\nYou are a Claude agent.") == render(
+        "You are a Claude agent."
+    )

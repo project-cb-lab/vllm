@@ -13,6 +13,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
     kv_lease_extension,
 )
 from vllm.logger import init_logger
+from vllm.utils.math_utils import cdiv
+from vllm.v1.core.block_pool import DISCARD_BLOCK_ID
+from vllm.v1.core.single_type_kv_cache_manager import NixlShortConvStateManager
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -21,6 +24,19 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 logger = init_logger(__name__)
+
+
+def _handoff_tail(ids: list[int], tokens: int) -> list[int]:
+    # Only transmit materialized rows. The consumer takes an end-aligned
+    # suffix of this interval when some prefix blocks were already local.
+    first = cdiv(tokens, 4) - len(ids)
+    needed = NixlShortConvStateManager.handoff_blocks(tokens)
+    if needed and needed[0] < first:
+        raise ValueError("Truncated Inkling convolution history at handoff")
+    tail = [ids[i - first] for i in needed]
+    if any(i <= DISCARD_BLOCK_ID for i in tail):
+        raise ValueError("Missing Inkling convolution history at handoff")
+    return tail
 
 
 class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
@@ -277,6 +293,11 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             block_ids = self.get_exchange_clipped_blocks(block_ids)
 
             remote_num_tokens = request.num_computed_tokens
+            for group, ids in zip(
+                self.kv_cache_config.transfer_groups, block_ids, strict=True
+            ):
+                if group.manager_cls is NixlShortConvStateManager:
+                    ids[:] = _handoff_tail(ids, remote_num_tokens)
 
         return delay_free_blocks, dict(
             do_remote_prefill=is_p_node,

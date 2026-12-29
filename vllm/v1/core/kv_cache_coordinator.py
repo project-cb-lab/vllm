@@ -134,6 +134,11 @@ class KVCacheCoordinator(ABC):
         self.group_block_sizes = tuple(
             manager.block_size for manager in self.single_type_managers
         )
+        self._boundary_tracking_managers = tuple(
+            manager
+            for manager in self.single_type_managers
+            if manager.tracks_reachable_boundaries
+        )
 
         # A positive retention interval must be a multiple of the base hit granularity
         # (``scheduler_block_size``) to land on real cache-hit boundaries.
@@ -220,6 +225,20 @@ class KVCacheCoordinator(ABC):
                     prefill_end=prefill_end,
                 )
         return num_blocks_to_allocate
+
+    def set_reachable_boundaries(self, request: Request) -> None:
+        """Tell managers which positions `cache_blocks` can keep for `request`."""
+        if not self._boundary_tracking_managers:
+            return
+        boundaries = (
+            *replay_boundaries(
+                request.num_prompt_tokens,
+                num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
+            ),
+            request.shared_prefix_boundary,
+        )
+        for manager in self._boundary_tracking_managers:
+            manager.set_reachable_boundaries(request.request_id, boundaries)
 
     def allocate_new_computed_blocks(
         self,
@@ -445,6 +464,17 @@ class KVCacheCoordinator(ABC):
         """Notify each manager that a new step is starting."""
         for manager in self.single_type_managers:
             manager.new_step_starts()
+
+    def defers_hit(
+        self, new_computed_blocks: tuple[Sequence[KVCacheBlock], ...]
+    ) -> bool:
+        """Whether any group must wait a step to take this hit."""
+        return any(
+            manager.defers_hit(blocks)
+            for manager, blocks in zip(
+                self.single_type_managers, new_computed_blocks, strict=True
+            )
+        )
 
 
 class KVCacheCoordinatorNoPrefixCache(KVCacheCoordinator):

@@ -31,12 +31,13 @@ from vllm.utils.system_utils import (
 )
 from vllm.v1.engine.utils import get_engine_process_shutdown_timeout
 
-from .launcher import NoSignalServer
+from .launcher import _ENGINE_TEARDOWN_S, NoSignalServer
 from .utils.server_utils import get_uvicorn_log_config
 
 logger = init_logger(__name__)
 
-CHILD_EXIT_GRACE_S = 5.0
+# A child gives its engine `_ENGINE_TEARDOWN_S` past the drain, then stops itself.
+CHILD_EXIT_GRACE_S = _ENGINE_TEARDOWN_S + 5.0
 
 
 def infer_multi_port_external_lb_start_rank(args: argparse.Namespace) -> int:
@@ -131,6 +132,10 @@ def _build_vllm_dp_server_args(
     child_args.data_parallel_supervisor_port = None
     child_args.api_server_count = 1
     child_args.device_ids = _build_device_ids(args, local_rank)
+    # The parser resolves one segment name, but every child creates its own.
+    shm_name = getattr(args, "mm_shm_cache_buffer_name", None)
+    if shm_name is not None:
+        child_args.mm_shm_cache_buffer_name = f"{shm_name}_{local_rank}"
     return child_args
 
 
