@@ -8056,6 +8056,37 @@ def test_sparse_handoff_recycles_intermediate_chunk_tails():
     assert [i for i, bid in enumerate(blocks) if bid] == [512 // 4 - 1, 544 // 4 - 1]
 
 
+@pytest.mark.parametrize(
+    "tokens, hit",
+    [(256, 255), (1280, 1279), (1536, 1535), (1536, 1280), (1537, 1536), (1667, 1536)],
+)
+@pytest.mark.parametrize("chunk", [16, 300, 8192])
+def test_sparse_handoff_after_cpu_hit(tokens, hit, chunk):
+    """A CPU load ending right before an aligned prompt end still hands off.
+
+    Only the rows before the hit are loaded, so selecting an earlier replay
+    block raised in the prefill scheduler and stopped the engine.
+    """
+    manager = _sparse_swa_kv_cache_manager(600, handoff="producer", alignment=256)
+    req = make_request("p", list(range(tokens)), 4, sha256)
+    manager.new_step_starts()
+    assert manager.allocate_slots(
+        req, 0, num_external_computed_tokens=hit, delay_cache_blocks=True
+    )
+    done = req.num_computed_tokens = hit
+    while done < tokens:
+        manager.new_step_starts()
+        manager.remove_skipped_blocks("p", done, tokens)
+        num_new_tokens = min(chunk, tokens - done)
+        assert manager.allocate_slots(req, num_new_tokens)
+        done = req.num_computed_tokens = done + num_new_tokens
+    manager.remove_skipped_blocks("p", tokens, tokens)
+    ids = manager.get_block_ids_for_computed_tokens("p", tokens)[1]
+    needed = manager.coordinator.single_type_managers[1].handoff_blocks(tokens)
+    assert needed[-1] == (tokens - 1) // 4
+    assert all(ids[i] for i in needed)
+
+
 def test_sparse_handoff_checks_unified_block_size():
     with pytest.raises(ValueError, match="four-token"):
         _sparse_swa_kv_cache_manager(handoff="producer", conv_block_size=8)
