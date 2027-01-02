@@ -16,6 +16,9 @@ from transformers import TokenizersBackend
 
 from tests.tokenizers_.test_deepseek_v4 import FakeHfTokenizer
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.entrypoints.serve.exception_handling.error_response import (
+    create_error_response,
+)
 from vllm.renderers import BaseRenderer
 from vllm.renderers.chat_utils import BaseMultiModalItemTracker
 from vllm.renderers.deepseek_v4 import DeepseekV4Renderer
@@ -43,6 +46,33 @@ def tool_call(name, arguments="{}"):
         "type": "function",
         "function": {"name": name, "arguments": arguments},
     }
+
+
+@pytest.mark.parametrize(
+    "message", [{"role": "developer", "content": ""}, {"role": "developer"}]
+)
+def test_empty_developer_content_is_a_client_error(message):
+    with pytest.raises(ValueError) as exc_info:
+        render([message], thinking=False)
+
+    error = create_error_response(exc_info.value)
+    assert error.error.code == 400
+    assert error.error.type == "BadRequestError"
+    assert error.error.message == "Developer message content must not be empty."
+    assert "_image_indices" not in error.model_dump_json()
+    assert str(message) not in error.error.message
+
+
+def test_valid_developer_content_renders_as_user_turn():
+    assert render(
+        [{"role": "developer", "content": "answer briefly"}], thinking=False
+    ) == ("<｜begin▁of▁sentence｜><｜User｜>answer briefly<｜Assistant｜></think>")
+
+
+def test_empty_system_content_remains_valid():
+    assert render([{"role": "system", "content": ""}], thinking=False) == (
+        "<｜begin▁of▁sentence｜><｜System｜><｜Assistant｜></think>"
+    )
 
 
 @pytest.mark.parametrize("case_id", [1, 2, 3, 4, 5])
@@ -226,6 +256,62 @@ def test_mid_system_gets_its_own_marker_and_generation_header():
     ) == (
         "<｜begin▁of▁sentence｜><｜User｜>question"
         "<｜System｜>answer briefly<｜Assistant｜></think>"
+    )
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        (
+            {"thinking": False},
+            (
+                "<｜begin▁of▁sentence｜><｜System｜>You are helpful."
+                "<｜Assistant｜></think>"
+            ),
+        ),
+        (
+            {"thinking": True, "reasoning_effort": "low"},
+            (
+                "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 "
+                "(range 1-100, the higher the value, "
+                "the more thorough the reasoning)\n\n"
+                "You are helpful.<｜Assistant｜><think>"
+            ),
+        ),
+        (
+            {"thinking": False, "add_generation_prompt": False},
+            "<｜begin▁of▁sentence｜><｜System｜>You are helpful.",
+        ),
+    ],
+)
+def test_system_only_request_generation_header(kwargs, expected):
+    assert render([{"role": "system", "content": "You are helpful."}], **kwargs) == (
+        expected
+    )
+
+
+def test_leading_system_before_assistant_gets_assistant_header():
+    messages = [
+        {"role": "system", "content": "policy"},
+        {"role": "assistant", "content": "hello"},
+    ]
+    assert render(messages, thinking=False, add_generation_prompt=False) == (
+        "<｜begin▁of▁sentence｜><｜System｜>policy"
+        "<｜Assistant｜></think>hello<｜end▁of▁sentence｜>"
+    )
+    assert render(messages, thinking=False) == (
+        "<｜begin▁of▁sentence｜><｜System｜>policy"
+        "<｜Assistant｜></think>hello<｜end▁of▁sentence｜>"
+        "<｜Assistant｜></think>"
+    )
+    assert render(
+        [*messages, {"role": "user", "content": "question"}],
+        thinking=True,
+    ) == (
+        "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 "
+        "(range 1-100, the higher the value, the more thorough the reasoning)\n\n"
+        "policy<｜Assistant｜></think>hello<｜end▁of▁sentence｜>"
+        "<｜User｜>question<｜Assistant｜><think>"
     )
 
 
@@ -711,6 +797,11 @@ _FIELDS = {
     ),
     "arguments": lambda v: (_tool_turn(tool_call("f", json.dumps({"x": v}))), None),
     "arguments_key": lambda v: (_tool_turn(tool_call("f", json.dumps({v: 1}))), None),
+    # A non-string value is rendered as JSON, with its strings inside.
+    "arguments_json": lambda v: (
+        _tool_turn(tool_call("f", json.dumps({"x": [v]}))),
+        None,
+    ),
     "double_encoded": lambda v: (
         _tool_turn(tool_call("f", json.dumps(json.dumps({"x": v})))),
         None,
@@ -734,8 +825,17 @@ _FIELDS = {
 @pytest.mark.parametrize("token", [IMAGE_PLACEHOLDER, "</think>", REF])
 def test_reserved_tokens_in_text_are_plain_text(field, token):
     """As in deepseek-recipe, a reserved token in any client text is plain text;
-    only the grounding tokens in assistant content and reasoning stay special."""
-    special = token == REF and field in ("assistant", "reasoning_content")
+    only the grounding tokens in assistant content, reasoning, and (as in V4.1's
+    reference encoding, unlike deepseek-recipe) tool call arguments stay
+    special."""
+    special = token == REF and field in (
+        "assistant",
+        "reasoning_content",
+        "arguments",
+        "arguments_key",
+        "arguments_json",
+        "double_encoded",
+    )
 
     def render(value, tokenize):
         messages, tools = _FIELDS[field](value)

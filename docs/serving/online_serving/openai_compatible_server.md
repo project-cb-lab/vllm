@@ -82,6 +82,9 @@ To call the server, in your preferred text editor, create a script that uses an 
 
     To disable this behavior, please pass `--generation-config vllm` when launching the server.
 
+!!! note
+    To limit the output of requests that do not set `max_tokens`, pass `--override-generation-config '{"default_max_new_tokens": N}'`. To cap every request, use `max_new_tokens` instead, or set both. The Completions API always defaults to 16.
+
 ## Extra Parameters
 
 vLLM supports a set of parameters that are not part of the OpenAI API.
@@ -225,6 +228,12 @@ limit as `/v1/completions`. It accepts up to 1,024 conversations in the outer
 `messages` list by default. Set the variable to a positive integer before
 starting the server to change the limit. Larger batches receive HTTP 400
 before any conversation is preprocessed.
+
+With `--tokenizer-mode deepseek_v41`, a `developer` message that reaches rendering
+must have non-empty content; empty or missing content returns HTTP 400. Default
+thinking preprocessing can discard developer messages before the last user turn,
+so this validation does not apply to those discarded messages. Empty `system`
+content remains supported.
 
 With `--enable-prompt-tokens-details`, `/v1/chat/completions/batch` sums `cached_tokens`, `created_cache_tokens` and per-modality `multimodal_tokens` across conversations in `usage.prompt_tokens_details`; an unreported cache count makes that total `null`, and disabling the flag leaves the details `null`.
 

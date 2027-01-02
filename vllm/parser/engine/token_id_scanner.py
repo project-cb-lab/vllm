@@ -297,6 +297,18 @@ class TokenIDScanner:
         if pos == 0:
             return results
 
+        # A trailing dropped token (EOS) may have no text in delta_text. Defer
+        # it instead of matching it to ordinary text that spells the same.
+        last = results[-1]
+        if isinstance(last, PreLexedTerminal) and last.terminal == DROP_TERMINAL:
+            head = results[:-1]
+            head_text = self._join_decoded_text(head)
+            if head_text and delta_text.endswith(head_text):
+                self._deferred_terminals.append(last)
+                self._deferred_prefix_token_counts.append(0)
+                holdback = delta_text[: -len(head_text)]
+                return [TextChunk(holdback), *head] if holdback else head
+
         # Fallback: SentencePiece context-dependent decoding mismatch.
         # Rebuild from delta_text using PreLexedTerminals as split anchors.
         return self._rebuild_from_anchors(delta_text, results)
@@ -324,15 +336,10 @@ class TokenIDScanner:
 
         Anchors are resolved right-to-left with `rfind` so that each
         anchor binds to the *rightmost* available occurrence of its
-        text.  This prevents earlier literal lookalikes (e.g. a user
-        mentioning `<tool_call>` in prose) from stealing the position
-        of a real special-token anchor that appears later.
-
-        If the same anchor text appears multiple times as real special
-        tokens (not prose), the rightmost-first binding could misalign.
-        In practice this doesn't happen: each special token ID maps to
-        a distinct PreLexedTerminal, and duplicates in prose are resolved
-        by the token-ID filtering layer above.
+        text, after skipping the literal lookalikes (e.g. `<tool_call>`
+        mentioned in prose) that the ordinary tokens following it spell.
+        This keeps lookalikes on either side of a real special-token
+        anchor from stealing its position.
         """
         anchors = [item for item in results if isinstance(item, PreLexedTerminal)]
         if not anchors:
@@ -349,11 +356,18 @@ class TokenIDScanner:
                 count_groups[group_idx] += item.token_count
 
         # Resolve positions right-to-left: each anchor gets the
-        # rightmost occurrence that is still before the next anchor.
+        # rightmost occurrence that is still before the next anchor and
+        # is not spelled by the ordinary tokens in between.
         positions: list[int] = [-1] * len(anchors)
         search_end = len(delta_text)
         for i in range(len(anchors) - 1, -1, -1):
-            pos = delta_text.rfind(anchors[i].text, 0, search_end)
+            text = anchors[i].text
+            pos = delta_text.rfind(text, 0, search_end)
+            for _ in range("".join(token_groups[i + 1]).count(text)):
+                earlier = delta_text.rfind(text, 0, max(pos, 0))
+                if earlier < 0:
+                    break
+                pos = earlier
             if pos >= 0:
                 positions[i] = pos
                 search_end = pos

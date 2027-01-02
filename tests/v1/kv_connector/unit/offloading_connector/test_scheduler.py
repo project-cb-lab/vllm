@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import mmap
+import random
 import threading
 import weakref
 from collections.abc import Callable, Iterable
@@ -109,6 +110,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     HiSparseHostManager,
     SlidingWindowManager,
+    SparseSlidingWindowManager,
 )
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.kv_cache_interface import (
@@ -121,6 +123,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
+    LookupPolicy,
     LookupResult,
     Medium,
     OffloadingEvent,
@@ -5555,6 +5558,119 @@ def test_sliding_window_unaligned_initial_run(middle, expected):
     )
 
 
+@pytest.mark.parametrize("window", [1, 2, 3, 8])
+@pytest.mark.parametrize("start_chunk_idx", [0, 3, 8])
+@pytest.mark.parametrize("blocks_per_chunk", [1, 3])
+def test_sliding_window_lookup_matches_full_scan(
+    window, start_chunk_idx, blocks_per_chunk
+):
+    """Evictions and skipped gaps must break a run just like an explicit miss."""
+    scheduler = _make_final_swa_tail_scheduler(blocks_per_chunk)
+    stride, num_chunks = 8, 45
+    rng = random.Random(0)
+    keys = to_keys(range(start_chunk_idx, num_chunks))
+    chunk_window = (window + blocks_per_chunk - 1) // blocks_per_chunk
+    lookup_window = SlidingWindowManager.lookup_block_window(
+        SlidingWindowManager.config(sliding_window=window + 1),
+        block_size=1,
+        alignment_tokens=stride,
+        retention_interval=0,
+    )
+    reachable = {
+        block // blocks_per_chunk
+        for end in range(stride, num_chunks * blocks_per_chunk + 1, stride)
+        for block in range(end - window, end)
+    }
+    lookup = _as_mock(scheduler.manager.lookup)
+    for _ in range(50):
+        stored = {chunk for chunk in sorted(reachable) if rng.random() < 0.6}
+
+        def check(key, ctx, stored=stored):
+            chunk = int(get_offload_block_hash(key))
+            return LookupResult.HIT if chunk in stored else LookupResult.MISS
+
+        lookup.side_effect = check
+
+        def scan(lookup_window):
+            return scheduler._sliding_window_lookup(
+                keys,
+                chunk_window,
+                _EMPTY_REQ_CTX,
+                probe=scheduler_module._LookupProbe(),
+                start_chunk_idx=start_chunk_idx,
+                lookup_window=lookup_window,
+            )
+
+        expected = scan(None)
+        assert scan(lookup_window) == expected
+
+
+@pytest.mark.parametrize("full_block,blocks_per_chunk", [(32, 1), (18, 2), (17, 2)])
+@pytest.mark.parametrize(
+    "retention_interval,policy",
+    [
+        (0, LookupPolicy.LOCAL_RETENTION),
+        (0, LookupPolicy.ALL),
+        (72, LookupPolicy.LOCAL_RETENTION),
+        (None, LookupPolicy.LOCAL_RETENTION),
+    ],
+)
+def test_sliding_window_remote_lookup_asks_only_for_reachable_chunks(
+    full_block, blocks_per_chunk, retention_interval, policy
+):
+    """With RETRY on every key the scan visits every candidate window."""
+    config = _make_vllm_config(extra_config={"blocks_per_chunk": blocks_per_chunk})
+    config.speculative_config = None
+    config.cache_config.prefix_cache_retention_interval = retention_interval
+    attention = dict(num_kv_heads=1, head_size=1, dtype=torch.float32)
+    kv_config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=20,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                make_kv_cache_group(
+                    ["full"], AttentionSpec(block_size=full_block, **attention)
+                ),
+                make_kv_cache_group(
+                    ["window"],
+                    sliding_window_layer(block_size=4, sliding_window=8, **attention),
+                ),
+            ],
+        )
+    )
+    spec = MockOffloadingSpec(build_offloading_config(config, kv_config))
+    scheduler = OffloadingConnectorScheduler(spec, config, kv_config)
+    spec.manager.lookup.return_value = LookupResult.RETRY
+    spec.manager.on_new_request.return_value = RequestOffloadingContext(
+        lookup_policy=policy
+    )
+    alignment = full_block * blocks_per_chunk
+    request = create_request(
+        num_tokens=alignment * 10 + 1, block_size=spec.tokens_per_hash
+    )
+    scheduler.on_new_request(request)
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+
+    chunk_size = 4 * blocks_per_chunk
+    expected = set(range(alignment * 10 // chunk_size))
+    if (
+        retention_interval == 0
+        and policy is LookupPolicy.LOCAL_RETENTION
+        and alignment % 4 == 0
+    ):
+        expected = {
+            token // chunk_size
+            for end in range(alignment, alignment * 10 + 1, alignment)
+            for token in range(end - 8, end)
+        }
+    looked_up = set()
+    for lookup_call in spec.manager.lookup.call_args_list:
+        key, ctx = lookup_call.args
+        if get_offload_group_idx(key) == 1:
+            looked_up.add(ctx.get_offload_key_position(key) // chunk_size - 1)
+    assert looked_up == expected
+
+
 class TestMaximalPrefixLookup:
     def test_all_hit(self):
         sched = _make_scheduler_with_lookup({1: LookupResult.HIT, 2: LookupResult.HIT})
@@ -9114,6 +9230,64 @@ def test_retention_interval_zero_stores_only_replay_boundaries(
             (1, 14),
             *(() if num_lookahead else ((1, 15),)),
         ),
+    )
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+@pytest.mark.parametrize("enable_prefix_caching", [True, False])
+def test_sparse_swa_stores_and_loads_only_reachable_tails(
+    request_runner, async_scheduling: bool, enable_prefix_caching: bool
+):
+    spec_kwargs: dict[str, Any] = dict(num_kv_heads=1, head_size=1, dtype=torch.float32)
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=200,
+        async_scheduling=async_scheduling,
+        enable_prefix_caching=enable_prefix_caching,
+        kv_cache_groups=[
+            make_kv_cache_group(["full"], AttentionSpec(block_size=16, **spec_kwargs)),
+            make_kv_cache_group(
+                ["conv"],
+                SparseSlidingWindowManager.layer_config(
+                    AttentionSpec(block_size=4, **spec_kwargs),
+                    sliding_window=4,
+                    max_in_flight_steps=2,
+                ),
+            ),
+        ],
+        retention_interval=0,
+    )
+    stored_keys: set[OffloadKey] = set()
+
+    def store(keys, req_context, trigger):
+        stored_keys.update(keys)
+        return generate_store_output(keys)
+
+    runner.manager.prepare_store.side_effect = store
+    runner.manager.lookup.side_effect = lambda key, req_context: (
+        LookupResult.HIT if key in stored_keys else LookupResult.MISS
+    )
+    conv_block_ids: list[int] = []
+
+    def record_conv_block_ids():
+        for req_status in runner.connector_scheduler._req_status.values():
+            conv_block_ids.extend(req_status.group_states[1].block_ids)
+
+    prompt = list(range(100))
+    runner.new_request(token_ids=prompt)
+    runner.run(
+        decoded_tokens=[EOS_TOKEN_ID],
+        expected_stored=(*((0, i) for i in range(6)), (1, 23)),
+        post_step_fn=record_conv_block_ids,
+    )
+    assert 0 in conv_block_ids
+
+    runner.scheduler.reset_prefix_cache()
+    runner.new_request(token_ids=prompt + list(range(1000, 1040)))
+    runner.run(
+        decoded_tokens=[EOS_TOKEN_ID],
+        expected_loaded=(*((0, i) for i in range(6)), (1, 23)),
+        expected_stored=((0, 6), (0, 7), (1, 31)),
     )
 
 

@@ -193,6 +193,7 @@ class ParserEngine(Parser):
         self._prompt_streaming_prepared: bool = False
 
         self._tool_slots: list[ToolCallSlot] = []
+        self._output_token_ids: Sequence[int] = ()
         self._deferred_content: str = ""
         self._deferred_reasoning: str = ""
         self._content_has_nonws: bool = False
@@ -309,6 +310,16 @@ class ParserEngine(Parser):
         if events or self._deferred_content:
             return self._events_to_delta(events, finished=True)
         return None
+
+    def set_output_token_ids(self, token_ids: Sequence[int]) -> None:
+        """Set the token IDs of the next complete output to be parsed.
+
+        They must decode to exactly the text passed to `extract_reasoning` or
+        `extract_tool_calls_from_content`. With them, special tokens are told
+        apart from ordinary text that spells the same; without them, both
+        match by text.
+        """
+        self._output_token_ids = token_ids
 
     def _reset(self, initial_state: ParserState | None = None) -> None:
         prompt_closed = initial_state is None and self._prompt_closes_reasoning
@@ -640,7 +651,7 @@ class ParserEngine(Parser):
         request: ChatCompletionRequest | ResponsesRequest,
     ) -> tuple[str | None, str | None]:
         self._reset()
-        events = self._feed(model_output, [])
+        events = self._feed(model_output, self._output_token_ids)
         events.extend(self._engine.finish())
 
         reasoning_parts: list[str] = []
@@ -720,7 +731,7 @@ class ParserEngine(Parser):
         self._check_skip_tool_parsing(request)
         _, parsed_content, tool_call_info = self._single_pass_parse(
             content,
-            [],
+            self._output_token_ids,
             initial_state=ParserState.CONTENT,
         )
         if parsed_content is not None and tool_call_info.content is None:
@@ -942,13 +953,14 @@ class ParserEngine(Parser):
         reasoning_parts: list[str] = []
 
         carried_deferred = self._deferred_content
+        deferred_parts: list[str] = []
         seen_tool_event = False
         suppress = self._suppress_tool_calls
         for event in events:
             match event.type:
                 case EventType.TEXT_CHUNK:
                     if seen_tool_event:
-                        self._deferred_content += event.value
+                        deferred_parts.append(event.value)
                     else:
                         content_parts.append(event.value)
                 case EventType.REASONING_CHUNK:
@@ -973,6 +985,9 @@ class ParserEngine(Parser):
                         self._handle_tool_end(event, tool_call_deltas)
                 case EventType.REASONING_START:
                     pass  # no delta-level effect
+
+        if deferred_parts:
+            self._deferred_content += "".join(deferred_parts)
 
         if len(tool_call_deltas) > 1:
             tool_call_deltas = self._coalesce_tool_call_deltas(tool_call_deltas)

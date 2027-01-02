@@ -5,7 +5,7 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, Final
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal
 
 from vllm.distributed.kv_events import MEDIUM_CPU
 from vllm.utils.gc_utils import untracked_list
@@ -293,10 +293,6 @@ class SingleTypeKVCacheManager(ABC):
         return self._has_partial_local_hit(
             new_computed_blocks, num_local_computed_tokens
         ) and self.block_pool.is_block_unmaterialized(new_computed_blocks[-1])
-
-    def get_num_blocks_to_reserve(self, request_id: str, num_tokens: int) -> int | None:
-        """Return a reservation, or None to use the allocation-based admission check."""
-        return None
 
     def get_num_blocks_to_allocate(
         self,
@@ -692,6 +688,20 @@ class SingleTypeKVCacheManager(ABC):
         )
 
         self.num_cached_block[request.request_id] = num_full_blocks
+
+    @classmethod
+    def lookup_block_window(
+        cls,
+        manager_config: ManagerConfig,
+        block_size: int,
+        alignment_tokens: int | None,
+        retention_interval: int | None,
+    ) -> range | None:
+        """Return the suffix of each alignment interval to probe, in blocks.
+
+        `block_size` includes DCP scaling. `None` means probe all blocks.
+        """
+        return None
 
     @classmethod
     def reachable_block_mask(
@@ -1095,6 +1105,8 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         spec decoding, which can re-prefill the last
         num_spec_prefill_tokens - 1 tokens from the end of the sequence and so
         must delay freeing/caching of blocks."""
+        nixl_handoff: Literal["producer", "consumer"] | None = None
+        """Retain the aligned prefix window during a NIXL pull."""
         bounded_replay: bool = False
         """DeepSeek-V4.1: replay the window instead of prefix caching it."""
         rebuilt_by_replay: bool = False
@@ -1147,6 +1159,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
             params.sliding_window
             - 1
             + params.extra_retained_tokens
+            + (block_size if params.nixl_handoff else 0)
             + max_in_flight_tokens,
             max_model_len,
         )
@@ -1176,6 +1189,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         params = self.manager_config.params
         assert isinstance(params, SlidingWindowManager.Params)
         self.num_retained_tokens = self.sliding_window_reach(self.manager_config)
+        self.nixl_handoff = params.nixl_handoff
         self.same_step_hits = params.same_step_hits
         self.cached_block_ids_this_step: set[int] = set()
 
@@ -1330,6 +1344,25 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         return computed_blocks, hit_length
 
     @classmethod
+    def lookup_block_window(
+        cls,
+        manager_config: ManagerConfig,
+        block_size: int,
+        alignment_tokens: int | None,
+        retention_interval: int | None,
+    ) -> range | None:
+        if (
+            retention_interval != 0
+            or alignment_tokens is None
+            or alignment_tokens % block_size
+        ):
+            return None
+        # Replay and shared-prefix boundaries round down to the alignment.
+        period = alignment_tokens // block_size
+        need = cdiv(cls.sliding_window_reach(manager_config), block_size)
+        return range(period - need, period) if need < period else None
+
+    @classmethod
     def reachable_block_mask(
         cls,
         start_block: int,
@@ -1434,26 +1467,39 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
             The number of tokens that will be skipped for attention computation.
 
         """
+        if self.nixl_handoff == "consumer":
+            num_computed_tokens = round_down(
+                num_computed_tokens, self.cache_hit_alignment_tokens
+            )
         return max(0, num_computed_tokens - self.num_retained_tokens)
 
+    def remove_skipped_blocks(
+        self,
+        request_id: str,
+        processed_computed_tokens: int,
+        num_prompt_tokens: int | None = None,
+    ) -> None:
+        # Only the producer's eviction boundary moves. CPU loads still restore
+        # the exact hit. Decode can release the replay window after first output.
+        if self.nixl_handoff == "producer":
+            processed_computed_tokens = round_down(
+                processed_computed_tokens, self.cache_hit_alignment_tokens
+            )
+        elif (
+            self.nixl_handoff == "consumer"
+            and num_prompt_tokens is not None
+            and processed_computed_tokens > num_prompt_tokens
+        ):
+            start = max(0, processed_computed_tokens - self.num_retained_tokens)
+            self._remove_blocks_in_range(request_id, 0, start // self.block_size)
+            return
+        super().remove_skipped_blocks(
+            request_id, processed_computed_tokens, num_prompt_tokens
+        )
 
-class DFlashSlidingWindowManager(SlidingWindowManager):
-    """Regular-attention sliding-window drafter KV read only near the end.
 
-    DFlash/DSpark context KV is a per-position projection of the target's
-    hidden states, and draft attention runs only past the last target token.
-    An allocation, including a KV-connector load's, therefore backs only the
-    blocks a draft step can read, those from `num_tokens_main_model -
-    tail_tokens` on; lower blocks are null, so a long prefill chunk holds one
-    tail rather than the whole chunk. The tail's margin over the window covers
-    in-flight drafts that may be rejected.
-
-    Frees and hits see no drafts in flight, so they use the window like plain
-    sliding window. A prefix hit at `h` for a request of `L` tokens needs
-    cached blocks only in `[L - sliding_window + 1, h)`: the drafter reads
-    only past the last target token, and everything from `h` on is
-    recomputed.
-    """
+class _TailBackedSlidingWindowManager(SlidingWindowManager):
+    """Sliding-window manager whose writers skip null block 0 and back step tails."""
 
     @dataclass(frozen=True, slots=True)
     class Params(SlidingWindowManager.Params):
@@ -1465,12 +1511,17 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
 
         @property
         def tail_tokens(self) -> int:
-            """Tokens below `T` a draft step can still read: the window, plus
-            the drafts each in-flight step counts in `T` and may reject."""
+            """Tokens below `T` a subsequent step can still read: the window,
+            plus the drafts each in-flight step counts in `T` and may reject."""
             return (
                 self.sliding_window
+                + self.extra_retained_tokens
                 + self.num_speculative_tokens * self.max_in_flight_steps
             )
+
+    @classmethod
+    def _max_boundary_blocks(cls, params: Params, block_size: int) -> int:
+        return 0
 
     @classmethod
     def max_admission_blocks(
@@ -1484,7 +1535,7 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         # back only their own trailing tail, however long their chunk. Both
         # bounds cover the lookahead slots past the last allocation's tokens.
         params = config.params
-        assert isinstance(params, DFlashSlidingWindowManager.Params)
+        assert isinstance(params, _TailBackedSlidingWindowManager.Params)
         window_blocks = super().max_admission_blocks(
             config,
             block_size,
@@ -1493,20 +1544,17 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         )
         assert window_blocks is not None
         tail_blocks = (
-            cdiv(
-                params.tail_tokens
-                + params.extra_retained_tokens
-                + params.num_lookahead_tokens,
-                block_size,
-            )
-            + 1
+            cdiv(params.tail_tokens + params.num_lookahead_tokens, block_size) + 1
         )
-        return min(window_blocks, (params.max_in_flight_steps + 1) * tail_blocks)
+        sparse_blocks = (params.max_in_flight_steps + 1) * tail_blocks + (
+            cls._max_boundary_blocks(params, block_size)
+        )
+        return min(window_blocks, sparse_blocks)
 
     def __init__(self, kv_cache_group: KVCacheGroup, **kwargs) -> None:
         super().__init__(kv_cache_group, **kwargs)
         params = self.manager_config.params
-        assert isinstance(params, DFlashSlidingWindowManager.Params)
+        assert isinstance(params, _TailBackedSlidingWindowManager.Params)
         self.tail_tokens = params.tail_tokens
         # req_id -> length of the block-table prefix known to be all null.
         self._num_null_prefix_blocks: dict[str, int] = {}
@@ -1516,6 +1564,8 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         request_id: str,
         first_block: int,
         last_block: int,
+        *,
+        keep_block: int = -1,
     ) -> None:
         # Earlier chunks' tails sit above null runs, so unlike the base scan
         # this one cannot stop at the first null block.
@@ -1527,20 +1577,18 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         start = self._num_null_prefix_blocks.get(request_id, 0)
         freed: list[KVCacheBlock] = []
         for i in range(last_block - 1, start - 1, -1):
-            if not blocks[i].is_null:
+            if i != keep_block and not blocks[i].is_null:
                 freed.append(blocks[i])
                 blocks[i] = self._null_block
         if freed:
             self.block_pool.free_blocks(freed)
+        if start <= keep_block < last_block:
+            last_block = keep_block
         self._num_null_prefix_blocks[request_id] = max(start, last_block)
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         self._num_null_prefix_blocks.pop(request_id, None)
         return super().pop_blocks_for_free(request_id)
-
-    def _num_unbacked_leading_blocks(self, num_tokens_main_model: int) -> int:
-        # Draft steps read only from the tail below the target tokens.
-        return max(num_tokens_main_model - self.tail_tokens, 0) // self.block_size
 
     def get_num_blocks_to_reserve(self, request_id: str, num_tokens: int) -> int:
         # The request span bounds short prompts; in-flight tails bound long ones.
@@ -1552,6 +1600,223 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
             cdiv(num_tokens, self.block_size), self.max_admission_blocks_per_request
         )
         return max(num_required_blocks - num_held_blocks, 0)
+
+    def get_num_blocks_to_allocate(
+        self,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+        apply_admission_cap: bool = False,
+        prefill_end: int = 0,
+    ) -> int:
+        if self.defers_hit(new_computed_blocks):
+            return self.block_pool.num_gpu_blocks + 1
+        if apply_admission_cap:
+            return self.get_num_blocks_to_reserve(request_id, num_tokens)
+        return super().get_num_blocks_to_allocate(
+            request_id,
+            num_tokens,
+            new_computed_blocks,
+            total_computed_tokens,
+            num_local_computed_tokens,
+            num_tokens_main_model,
+            prefill_end=prefill_end,
+        )
+
+
+class SparseSlidingWindowManager(_TailBackedSlidingWindowManager):
+    """Back step tails and reachable prefix-cache tails with physical blocks.
+
+    Writers must skip block zero (null_block) and read intra-step history from
+    activations.
+    """
+
+    @classmethod
+    def _max_boundary_blocks(
+        cls, params: _TailBackedSlidingWindowManager.Params, block_size: int
+    ) -> int:
+        # Resend, extension, and shared-prefix boundaries.
+        return 3 * cdiv(params.sliding_window - 1, block_size)
+
+    def __init__(self, kv_cache_group: KVCacheGroup, **kwargs) -> None:
+        super().__init__(kv_cache_group, **kwargs)
+        assert not self.enable_caching or self.retention_interval == 0
+        if self.nixl_handoff and self.block_size != 4:
+            raise ValueError(
+                "Inkling sparse handoff requires four-token convolution blocks"
+            )
+
+    def remove_skipped_blocks(
+        self,
+        request_id: str,
+        processed_computed_tokens: int,
+        num_prompt_tokens: int | None = None,
+    ) -> None:
+        if self.nixl_handoff != "producer":
+            return super().remove_skipped_blocks(
+                request_id, processed_computed_tokens, num_prompt_tokens
+            )
+        # Between aligned prefixes only the replay block and live tail survive.
+        first_live = self.get_num_skipped_tokens(processed_computed_tokens)
+        self._remove_blocks_in_range(
+            request_id,
+            0,
+            first_live // self.block_size,
+            keep_block=self._replay_block(processed_computed_tokens),
+        )
+
+    def _replay_block(self, tokens: int) -> int:
+        return (
+            round_down(tokens, self.cache_hit_alignment_tokens) // self.block_size - 1
+        )
+
+    def handoff_blocks(self, tokens: int) -> tuple[int, ...]:
+        """Block positions for the aligned replay prefix and the next token."""
+        replay = self._replay_block(tokens)
+        first = max(0, tokens - self.num_retained_tokens) // self.block_size
+        live = tuple(range(first, cdiv(tokens, self.block_size)))
+        return (replay, *live) if 0 <= replay < first else live
+
+    def allocate_external_computed_blocks(
+        self,
+        request_id: str,
+        num_local_computed_tokens: int,
+        num_external_computed_tokens: int,
+        record_for_zeroing: bool = True,
+        num_tokens_main_model: int = 0,
+    ) -> None:
+        if self.nixl_handoff != "consumer":
+            return super().allocate_external_computed_blocks(
+                request_id,
+                num_local_computed_tokens,
+                num_external_computed_tokens,
+                record_for_zeroing,
+                num_tokens_main_model,
+            )
+        if num_external_computed_tokens <= 0:
+            return
+        end = num_local_computed_tokens + num_external_computed_tokens
+        blocks = self.req_to_blocks[request_id]
+        start = len(blocks)
+        needed = [i for i in self.handoff_blocks(end) if i >= start]
+        allocated = self.block_pool.get_new_blocks(len(needed))
+        blocks.extend([self._null_block] * (cdiv(end, self.block_size) - start))
+        for i, block in zip(needed, allocated, strict=True):
+            blocks[i] = block
+        if self._record_new_block_ids and record_for_zeroing:
+            self.new_block_ids.extend(block.block_id for block in allocated)
+
+    def _allocation_mask(
+        self,
+        start: int,
+        end: int,
+        num_tokens_main_model: int,
+        reachable_boundaries: Sequence[int],
+    ) -> list[bool]:
+        if start >= end:
+            return []
+        # A KV connector can return a hit even with local prefix caching off.
+        assert len(reachable_boundaries) <= 3
+        mask = self.reachable_block_mask(
+            start,
+            end,
+            self.cache_hit_alignment_tokens,
+            self.group_block_size,
+            self.manager_config,
+            retention_interval=0,
+            reachable_boundaries=reachable_boundaries,
+        )
+        assert mask is not None
+        tail = max(num_tokens_main_model - self.tail_tokens, 0) // self.block_size
+        mask[max(tail - start, 0) :] = [True] * max(end - max(tail, start), 0)
+        return mask
+
+    def get_num_blocks_to_allocate(
+        self,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+        apply_admission_cap: bool = False,
+        prefill_end: int = 0,
+        *,
+        reachable_boundaries: Sequence[int] = (),
+    ) -> int:
+        num_blocks = super().get_num_blocks_to_allocate(
+            request_id,
+            num_tokens,
+            new_computed_blocks,
+            total_computed_tokens,
+            num_local_computed_tokens,
+            num_tokens_main_model,
+            apply_admission_cap=apply_admission_cap,
+            prefill_end=prefill_end,
+        )
+        if apply_admission_cap or self.defers_hit(new_computed_blocks):
+            return num_blocks
+        start = max(
+            len(self.req_to_blocks.get(request_id, ())) + len(new_computed_blocks),
+            cdiv(total_computed_tokens, self.block_size),
+        )
+        if (
+            self.nixl_handoff == "consumer"
+            and total_computed_tokens > num_local_computed_tokens
+        ):
+            # The base estimate counts the gap between replay and live rows.
+            first = max(
+                len(new_computed_blocks),
+                self.get_num_skipped_tokens(total_computed_tokens) // self.block_size,
+            )
+            backed = sum(i >= first for i in self.handoff_blocks(total_computed_tokens))
+            num_blocks -= cdiv(total_computed_tokens, self.block_size) - first - backed
+        return num_blocks - self._allocation_mask(
+            start,
+            cdiv(num_tokens, self.block_size),
+            num_tokens_main_model,
+            reachable_boundaries,
+        ).count(False)
+
+    def allocate_new_blocks(
+        self,
+        request_id: str,
+        num_tokens: int,
+        num_tokens_main_model: int,
+        *,
+        reachable_boundaries: Sequence[int] = (),
+    ) -> list[KVCacheBlock]:
+        assert request_id not in self._partial_hit_reqs
+        blocks = self.req_to_blocks[request_id]
+        mask = self._allocation_mask(
+            len(blocks),
+            cdiv(num_tokens, self.block_size),
+            num_tokens_main_model,
+            reachable_boundaries,
+        )
+        allocated = self.block_pool.get_new_blocks(sum(mask))
+        new_blocks = iter(allocated)
+        entries = [next(new_blocks) if backed else self._null_block for backed in mask]
+        blocks.extend(entries)
+        if self._record_new_block_ids:
+            self.new_block_ids.extend(block.block_id for block in allocated)
+        return entries
+
+
+class DFlashSlidingWindowManager(_TailBackedSlidingWindowManager):
+    """Regular-attention sliding-window drafter KV read only near the end.
+
+    A prefix hit at `h` for a request of `L` tokens needs cached blocks only in
+    `[L - sliding_window + 1, h)`: the drafter reads only past the last target
+    token, and everything from `h` on is recomputed.
+    """
+
+    def _num_unbacked_leading_blocks(self, num_tokens_main_model: int) -> int:
+        # Draft steps read only from the tail below the target tokens.
+        return max(num_tokens_main_model - self.tail_tokens, 0) // self.block_size
 
     @classmethod
     def find_longest_cache_hit(

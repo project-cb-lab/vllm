@@ -34,7 +34,10 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
-from vllm.parser.engine.adapters import ParserEngineToolAdapter
+from vllm.parser.engine.adapters import (
+    ParserEngineReasoningAdapter,
+    ParserEngineToolAdapter,
+)
 from vllm.parser.metrics import record_tool_parser_invocation
 from vllm.parser.utils import count_history_tool_calls
 from vllm.reasoning.abs_reasoning_parsers import ReasoningParser
@@ -841,6 +844,36 @@ class DelegatingParser(Parser):
         self._append_unstreamed_tool_args(delta_message)
         return delta_message
 
+    def _token_ids_for_text(
+        self, text: str | None, token_ids: Sequence[int]
+    ) -> Sequence[int]:
+        """Return the part of `token_ids` that decodes to exactly `text`.
+
+        The last ID may be a stop token that the text leaves out. Returns no
+        IDs when the two differ in any other way (e.g. a stop string cut the
+        text), so the caller falls back to matching by text.
+        """
+        if not text:
+            return ()
+        for ids in (token_ids, token_ids[:-1]):
+            if ids and self.model_tokenizer.decode(list(ids)) == text:
+                return ids
+        return ()
+
+    def _content_token_ids(
+        self, content: str | None, token_ids: Sequence[int]
+    ) -> Sequence[int]:
+        """Return the token IDs of `content`, the output left after reasoning."""
+        if ids := self._token_ids_for_text(content, token_ids):
+            return ids
+        if not isinstance(self._reasoning_parser, ParserEngineReasoningAdapter):
+            return ()
+        end = self._reasoning_parser.find_reasoning_end(token_ids)
+        if end is None:
+            return ()
+        start = end.offset if end.implicit else end.offset + 1
+        return self._token_ids_for_text(content, token_ids[start:])
+
     def parse(
         self,
         model_output: str,
@@ -849,7 +882,15 @@ class DelegatingParser(Parser):
         model_output_token_ids: Sequence[int] = (),
     ) -> tuple[str | None, str | None, list[FunctionCall] | None]:
         self._initialize_history_tool_call_cnt(request)
+        if isinstance(self._reasoning_parser, ParserEngineReasoningAdapter):
+            self._reasoning_parser.set_output_token_ids(
+                self._token_ids_for_text(model_output, model_output_token_ids)
+            )
         reasoning, content = self.extract_reasoning(model_output, request)
+        if isinstance(self._tool_parser, ParserEngineToolAdapter):
+            self._tool_parser.set_output_token_ids(
+                self._content_token_ids(content, model_output_token_ids)
+            )
         tool_calls, content = self._extract_tool_calls(
             content=content,
             request=request,

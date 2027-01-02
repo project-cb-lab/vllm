@@ -213,3 +213,32 @@ def test_delegating_parse_tool_choice_none(parser_cls, parser_name, sample):
         terminals,
         context=f"parser={parser_name}",
     )
+
+
+@pytest.mark.parametrize(
+    "parser_cls,sample",
+    _ALL_SAMPLES,
+    ids=lambda v: v.id if hasattr(v, "id") else "",
+)
+def test_delegating_parse_with_token_ids(parser_cls, sample):
+    """parse() gives the same output whether or not it gets the token IDs."""
+    validated_tools = (
+        _TOOLS_VALIDATOR.validate_python(sample.tools) if sample.tools else None
+    )
+    text = "".join(piece for _, piece in sample.tokens)
+
+    def parse(token_ids):
+        parser = parser_cls(
+            make_mock_tokenizer(sample),
+            validated_tools,
+            chat_template_kwargs=sample.chat_template_kwargs,
+        )
+        reasoning, content, tool_calls = parser.parse(
+            text,
+            _test_request(tools=sample.tools),
+            enable_auto_tools=True,
+            model_output_token_ids=token_ids,
+        )
+        return reasoning, content, [(c.name, c.arguments) for c in tool_calls or []]
+
+    assert parse([tid for tid, _ in sample.tokens]) == parse([])

@@ -35,6 +35,7 @@ from vllm.exceptions import (
     MaxQueuedTokensError,
     ProfilerAlreadyActiveError,
     QueueOverflowError,
+    RetryableRequestError,
     VLLMClientError,
     VLLMValidationError,
 )
@@ -328,11 +329,12 @@ class AsyncLLM(EngineClient):
         """Shutdown, cleaning up the background proc and IPC."""
         shutdown_prometheus()
 
-        if renderer := getattr(self, "renderer", None):
-            renderer.shutdown()
-
         if engine_core := getattr(self, "engine_core", None):
             engine_core.shutdown(timeout=timeout)
+
+        # Requests use the renderer until the drain in engine_core.shutdown() ends.
+        if renderer := getattr(self, "renderer", None):
+            renderer.shutdown()
 
         handler = getattr(self, "output_handler", None)
         if handler is not None:
@@ -352,9 +354,10 @@ class AsyncLLM(EngineClient):
         return self.output_processor.get_num_queued_tokens()
 
     def check_admission(self, n: int = 1, request_id: str | None = None) -> None:
-        """Reject the request if it would exceed queue limits.
+        """Reject the request if the server is shutting down or it would exceed
+        queue limits.
 
-        Both limits return HTTP 503 (Service Unavailable) so that load
+        All of these return HTTP 503 (Service Unavailable) so that load
         balancers and client SDKs retry on a different instance.
 
         - `max_num_queued_reqs`: approximate global cap on the number of
@@ -374,12 +377,18 @@ class AsyncLLM(EngineClient):
             request_id: Request id, used for logging only.
 
         Raises:
+            RetryableRequestError: If the server is shutting down.
             EngineFaultedError: If the engine has faulted and is awaiting
                 FT recovery.
             QueueOverflowError: If `max_num_queued_reqs` would be exceeded.
             MaxQueuedTokensError: If `max_num_queued_tokens` would be exceeded.
 
         """
+        if self.draining:
+            raise RetryableRequestError(
+                "Server is shutting down. Please retry on another instance."
+            )
+
         if (
             self.vllm_config.parallel_config.enable_fault_tolerance
             and self.engine_core.engine_status.get("status") != "healthy"

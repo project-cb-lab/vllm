@@ -44,6 +44,8 @@ _ACCEPT_DEFER_CHECKS = 5
 # The load of a worker that is not accepting (also the initial value of the
 # shared array), so it is never the least loaded.
 _NOT_ACCEPTING = 2**31 - 1
+# Teardown time EngineCore gets past the drain deadline, as in the gRPC server.
+_ENGINE_TEARDOWN_S = 5.0
 
 
 class NoSignalServer(uvicorn.Server):
@@ -269,6 +271,14 @@ async def serve_http(
 
     app.state.request_shutdown = request_shutdown
 
+    def start_draining() -> None:
+        # The multi-API-server launcher sends SIGUSR1 before it stops the
+        # engines: their exit is part of the shutdown, not a failure.
+        server.shutdown_requested = True
+        app.state.draining = True
+        if engine_client is not None:
+            engine_client.draining = True
+
     engine_client = app.state.engine_client
     watchdog_task = (
         loop.create_task(watchdog_loop(server, engine_client))
@@ -293,7 +303,7 @@ async def serve_http(
 
     async def handle_shutdown() -> None:
         await shutdown_event.wait()
-        app.state.draining = True
+        start_draining()
 
         if engine_client is not None:
             timeout = engine_client.vllm_config.shutdown_timeout
@@ -305,8 +315,11 @@ async def serve_http(
                 timeout,
             )
 
+            # EngineCore aborts what is left at the drain deadline; give it time
+            # to deliver those aborts and tear down before it is killed.
+            engine_timeout = (timeout + _ENGINE_TEARDOWN_S) if timeout > 0 else timeout
             await loop.run_in_executor(
-                None, partial(engine_client.shutdown, timeout=timeout)
+                None, partial(engine_client.shutdown, timeout=engine_timeout)
             )
             logger.info_once("[shutdown] API server: engine client stopped")
 
@@ -324,6 +337,7 @@ async def serve_http(
     try:
         loop.add_signal_handler(signal.SIGINT, request_shutdown)
         loop.add_signal_handler(signal.SIGTERM, request_shutdown)
+        loop.add_signal_handler(signal.SIGUSR1, start_draining)
         shutdown_task = loop.create_task(handle_shutdown())
 
         await server_task
